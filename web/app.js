@@ -2,8 +2,8 @@
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
-async function api(path) {
-  const res = await fetch(path);
+async function api(path, opts) {
+  const res = await fetch(path, opts);
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return res.json();
 }
@@ -20,6 +20,42 @@ $$('#nav button').forEach(btn => btn.addEventListener('click', () => {
   currentTab = btn.dataset.tab;
   if (loaders[currentTab]) loaders[currentTab]();
 }));
+
+/* ---------- компактные интерактивные таблицы: клик по заголовку = сортировка ---------- */
+function makeSortable(table) {
+  if (!table || table.__sortable) return;
+  table.__sortable = true;
+  $$('thead th', table).forEach((th, idx) => {
+    th.style.cursor = 'pointer';
+    th.addEventListener('click', () => {
+      const tbody = $('tbody', table);
+      if (!tbody) return;
+      const dir = th.dataset.dir === 'asc' ? 'desc' : 'asc';
+      $$('thead th', table).forEach(t => delete t.dataset.dir);
+      th.dataset.dir = dir;
+      const rows = $$('tbody tr', table);
+      rows.sort((a, b) => {
+        const av = (a.children[idx]?.textContent || '').trim();
+        const bv = (b.children[idx]?.textContent || '').trim();
+        const an = parseFloat(av.replace(/\s+/g, '').replace(',', '.'));
+        const bn = parseFloat(bv.replace(/\s+/g, '').replace(',', '.'));
+        let cmp;
+        if (av && bv && !isNaN(an) && !isNaN(bn)) cmp = an - bn;
+        else cmp = av.localeCompare(bv, 'ru', { numeric: true });
+        return dir === 'asc' ? cmp : -cmp;
+      });
+      rows.forEach(r => tbody.appendChild(r));
+    });
+  });
+}
+function filterTableRows(tableSel, q) {
+  const t = $(tableSel); if (!t) return;
+  q = (q || '').trim().toLowerCase();
+  $$('tbody tr', t).forEach(tr => {
+    tr.style.display = !q || tr.textContent.toLowerCase().includes(q) ? '' : 'none';
+  });
+}
+$$('table').forEach(makeSortable);
 
 /* ---------- sparkline (canvas) ---------- */
 function drawSpark(canvas, points) {
@@ -96,8 +132,9 @@ loaders.dashboard = async () => {
       <table class="heat"><thead><tr><th>Member</th>${names.map(n => `<th>${esc(n)}</th>`).join('')}</tr></thead>
       <tbody>${rows.map(([m, o]) => `<tr><td>${esc(m)}</td>${names.map(n => {
         const v = (o || {})[n];
-        return `<td class="cell ${v ? (v.ok ? 'ok' : 'bad') : ''}">${v ? (v.ok ? '✓' : '✗') : '·'}</td>`;
+        return `<td class="cell ${v ? (v.ok ? 'ok' : 'bad') : ''}" title="${esc(m)} → ${esc(n)}: ${v ? (v.ok ? 'жив' : '✗') : 'нет данных'}">${v ? (v.ok ? '✓' : '✗') : '·'}</td>`;
       }).join('')}</tr>`).join('')}</tbody></table>` : '<span class="warn">нет данных</span>';
+    makeSortable($('#services table'));
     $('#foot-status').textContent = `обновлено ${new Date().toLocaleTimeString()}`;
   } catch (e) {
     $('#foot-status').innerHTML = `<span class="bad">ошибка: ${esc(e.message)}</span>`;
@@ -115,11 +152,14 @@ loaders.timeline = async () => {
     $('#tl-table tbody').innerHTML = rows.map(r => `
       <tr><td>${fmtTime(r.ts)}</td><td>${esc(r.kind)}</td><td>${esc(r.member)}</td><td>${esc(r.text)}</td></tr>`).join('')
       || '<tr><td colspan="4" class="warn">пусто</td></tr>';
+    makeSortable($('#tl-table'));
+    filterTableRows('#tl-table', $('#tl-q').value);
   } catch (e) { /* тихо */ }
 };
 $('#tl-reload').addEventListener('click', loaders.timeline);
 $('#tl-hours').addEventListener('change', loaders.timeline);
 $('#tl-kind').addEventListener('change', loaders.timeline);
+$('#tl-q').addEventListener('input', () => filterTableRows('#tl-table', $('#tl-q').value));
 
 /* ---------- ноды ---------- */
 let ndOffset = 0; const ND_LIMIT = 100;
@@ -183,10 +223,41 @@ loaders.scan = async () => {
     const sel = $('#me-member'); const cur = sel.value;
     const members = [...new Set(rows.map(r => r.member))].sort();
     sel.innerHTML = '<option value="">все</option>' + members.map(m => `<option${m === cur ? ' selected' : ''}>${esc(m)}</option>`).join('');
+    makeSortable($('#me-table'));
+    filterTableRows('#me-table', $('#me-q').value);
   } catch (e) { /* тихо */ }
 };
 $('#me-reload').addEventListener('click', loaders.scan);
 $('#me-member').addEventListener('change', loaders.scan);
+$('#me-q').addEventListener('input', () => filterTableRows('#me-table', $('#me-q').value));
+
+/* ---------- LLM-пробы ---------- */
+loaders.llm = async () => {
+  try {
+    const d = await api('/api/probes?hours=24');
+    const targets = d.targets || [];
+    $('#llm-cards').innerHTML = targets.map(t => `
+      <div class="member-card">
+        <h3>${esc(t.name)} <span class="${t.ok ? 'ok' : 'bad'}">${t.ok ? '✓' : '✗'}</span></h3>
+        <div class="ms">${t.ms != null ? Math.round(t.ms) + ' ms' : '—'}${t.code ? ' · HTTP ' + t.code : ''} · ${esc(t.kind || '')} · ${fmtTime(t.ts)}</div>
+        ${t.error ? `<div class="ms bad" title="${esc(t.error)}">${esc(String(t.error).slice(0, 80))}</div>` : ''}
+        <canvas data-spark="${esc(t.name)}"></canvas>
+      </div>`).join('') || '<div class="card warn">Проб ещё не было — подождите интервал или нажмите «Пробить сейчас».</div>';
+    $$('#llm-cards canvas').forEach(cv => drawSpark(cv, (d.series || {})[cv.dataset.spark]));
+    $('#llm-table tbody').innerHTML = targets.map(t => `
+      <tr><td>${esc(t.name)}</td><td>${esc(t.kind || '')}</td>
+      <td class="${t.ok ? 'ok' : 'bad'}">${t.ok ? 'жив' : '✗ мёртв'}</td>
+      <td>${t.ms != null ? Math.round(t.ms) : '—'}</td><td>${t.code ?? '—'}</td>
+      <td>${fmtTime(t.ts)}</td><td title="${esc(t.url || '')}">${esc(t.error || t.url || '')}</td></tr>`).join('')
+      || '<tr><td colspan="7" class="warn">пусто</td></tr>';
+    makeSortable($('#llm-table'));
+  } catch (e) { /* тихо */ }
+};
+$('#llm-run').addEventListener('click', async () => {
+  try { await api('/api/probes/run', { method: 'POST' }); } catch (e) { /* тихо */ }
+  loaders.llm();
+});
+setInterval(() => { if (currentTab === 'llm') loaders.llm(); }, 5000);
 
 /* ---------- параметры ---------- */
 loaders.params = async () => {

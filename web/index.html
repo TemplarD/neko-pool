@@ -15,6 +15,7 @@
     <button data-tab="nodes">Ноды</button>
     <button data-tab="subs">Подписки</button>
     <button data-tab="scan">Скан нод</button>
+    <button data-tab="llm">LLM</button>
     <button data-tab="params">Параметры</button>
   </nav>
 </header>
@@ -25,8 +26,18 @@
     <div id="counters" class="card counters"></div>
     <h2>Members (24ч)</h2>
     <div id="members" class="grid"></div>
-    <h2>Матрица сервисов</h2>
+    <h2>Матрица сервисов <span class="hint">(клик по заголовку — сортировка)</span></h2>
     <div id="services" class="card"></div>
+  </section>
+
+  <section id="tab-llm" class="tab">
+    <div class="filters">
+      <button id="llm-run">Пробить сейчас</button>
+      <span class="hint">цели: ~/.local/share/neko-pool/probes.json (опционально) · интервал NEKOPOOL_PROBE_INTERVAL</span>
+    </div>
+    <h2>Цели (24ч)</h2>
+    <div id="llm-cards" class="grid"></div>
+    <table id="llm-table"><thead><tr><th>Цель</th><th>Тип</th><th>Статус</th><th>ms</th><th>HTTP</th><th>Обновлено</th><th>URL / ошибка</th></tr></thead><tbody></tbody></table>
   </section>
 
   <section id="tab-timeline" class="tab">
@@ -39,9 +50,10 @@
           <option value="member">member</option>
         </select>
       </label>
+      <input id="tl-q" placeholder="фильтр по тексту…">
       <button id="tl-reload">Обновить</button>
     </div>
-    <table id="tl-table"><thead><tr><th>Время</th><th>Kind</th><th>Member</th><th>Событие</th></tr></thead><tbody></tbody></table>
+    <div class="tablewrap"><table id="tl-table"><thead><tr><th>Время</th><th>Kind</th><th>Member</th><th>Событие</th></tr></thead><tbody></tbody></table></div>
   </section>
 
   <section id="tab-nodes" class="tab">
@@ -66,9 +78,10 @@
     <h2>Ошибки member'ов (24ч)</h2>
     <div class="filters">
       <select id="me-member"><option value="">все</option></select>
+      <input id="me-q" placeholder="фильтр по тексту…">
       <button id="me-reload">Обновить</button>
     </div>
-    <table id="me-table"><thead><tr><th>Время</th><th>Member</th><th>Level</th><th>Тег ноды</th><th>Сообщение</th></tr></thead><tbody></tbody></table>
+    <div class="tablewrap"><table id="me-table"><thead><tr><th>Время</th><th>Member</th><th>Level</th><th>Тег ноды</th><th>Сообщение</th></tr></thead><tbody></tbody></table></div>
   </section>
 
   <section id="tab-params" class="tab">

@@ -42,3 +42,16 @@ tr:last-child td { border-bottom: none; }
 pre.card { white-space: pre-wrap; word-break: break-all; font-size: 12px; }
 footer { padding: 10px 16px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--border); margin-top: 20px; }
 .heat td.cell { text-align: center; font-variant-numeric: tabular-nums; }
+
+/* ---------- компактные интерактивные таблицы ---------- */
+th, td { padding: 4px 8px; font-size: 12.5px; }
+thead th { user-select: none; }
+thead th:hover { color: var(--fg); }
+th[data-dir="asc"]::after { content: " ▲"; font-size: 9px; opacity: .75; }
+th[data-dir="desc"]::after { content: " ▼"; font-size: 9px; opacity: .75; }
+tbody tr:hover td { background: #262033; }
+tbody tr:nth-child(even) td { background: rgba(255,255,255,.015); }
+.tablewrap { max-height: 65vh; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+.tablewrap table { border: none; }
+.tablewrap thead th { position: sticky; top: 0; z-index: 2; }
+.hint { color: var(--muted); font-size: 12px; font-weight: 400; text-transform: none; letter-spacing: 0; }
