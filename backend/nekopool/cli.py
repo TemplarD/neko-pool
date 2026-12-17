@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import config, db
 from .collector import Collector
+from .probes import ProbeRunner
 
 
 def _open():
@@ -20,6 +21,20 @@ def _open():
 def cmd_collect_once() -> int:
     conn = _open()
     Collector(conn, config.POOL_STATE_DIR, config.POOL_DATA_DIR).poll_once()
+    conn.close()
+    return 0
+
+
+def cmd_probes_once() -> int:
+    conn = _open()
+    runner = ProbeRunner(conn, config.probe_targets(),
+                         interval=config.PROBE_INTERVAL, timeout=config.PROBE_TIMEOUT,
+                         retention_days=config.CHECK_RETENTION_DAYS)
+    for r in runner.run_once():
+        mark = "✓" if r["ok"] else "✗"
+        code = f" [{r['code']}]" if r["code"] else ""
+        err = f" {r['error']}" if r["error"] else ""
+        print(f"{mark} {r['name']}: {r['ms']:.0f} ms{code}{err}")
     conn.close()
     return 0
 
@@ -77,6 +92,19 @@ def cmd_status() -> int:
     subs = conn.execute("SELECT name, source_kind, node_count FROM subscriptions ORDER BY name").fetchall()
     if subs:
         print("Подписки: " + ", ".join(f"{r['name']}({r['source_kind']}, {r['node_count']} нод)" for r in subs))
+
+    # последние пробы LLM-эндпоинтов
+    prows = conn.execute(
+        """SELECT p.name, p.ok, p.ms, p.code, p.ts FROM probes p
+           WHERE p.ts = (SELECT MAX(ts) FROM probes p2 WHERE p2.name = p.name)""").fetchall()
+    if prows:
+        parts = []
+        for r in sorted(prows, key=lambda r: r["name"]):
+            mark = "✓" if r["ok"] else "✗"
+            age = now - float(r["ts"])
+            ms = f"{r['ms']:.0f}ms" if r["ms"] is not None else ""
+            parts.append(f"{r['name']}: {mark}{ms}({age:.0f}с)")
+        print("LLM-пробы: " + "  ".join(parts))
     conn.close()
     return 0
 
@@ -99,11 +127,18 @@ def cmd_app() -> int:
                           poll_interval=config.POLL_INTERVAL)
     t = threading.Thread(target=collector.run_forever, daemon=True, name="collector")
     t.start()
+    prober = ProbeRunner(conn, config.probe_targets(),
+                         interval=config.PROBE_INTERVAL, timeout=config.PROBE_TIMEOUT,
+                         retention_days=config.CHECK_RETENTION_DAYS)
+    tp = threading.Thread(target=prober.run_forever, daemon=True, name="prober")
+    tp.start()
     app = create_app()
+    app.state.probe_runner = prober
     try:
         uvicorn.run(app, host="127.0.0.1", port=config.PORT, log_level="warning")
     finally:
         collector.stop()
+        prober.stop()
     return 0
 
 
@@ -114,6 +149,7 @@ def main(argv=None) -> int:
     sub.add_parser("app", help="запустить сервер мониторинга (по умолчанию :8790)")
     sub.add_parser("status", help="краткий статус в терминал")
     sub.add_parser("collect-once", help="один проход коллектора и выход")
+    sub.add_parser("probes-once", help="один проход LLM-проб и выход")
     args = ap.parse_args(argv)
     if args.cmd == "app":
         return cmd_app()
@@ -121,6 +157,8 @@ def main(argv=None) -> int:
         return cmd_status()
     if args.cmd == "collect-once":
         return cmd_collect_once()
+    if args.cmd == "probes-once":
+        return cmd_probes_once()
     return 2
 
 

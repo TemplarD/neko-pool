@@ -157,6 +157,28 @@ def create_app() -> FastAPI:
                          (member, since, limit))
         return _rows("SELECT ts, member, level, tag, message FROM member_log_errors WHERE ts>=? ORDER BY ts DESC LIMIT ?", (since, limit))
 
+    @app.get("/api/probes")
+    def probes(hours: float = 24):
+        """Последний результат по каждой цели + серия точек для спарклайна."""
+        since = time.time() - hours * 3600
+        latest = _rows(
+            """SELECT p.ts, p.name, p.kind, p.url, p.ok, p.ms, p.code, p.error FROM probes p
+               WHERE p.ts = (SELECT MAX(ts) FROM probes p2 WHERE p2.name = p.name)""")
+        hist = _rows("SELECT name, ts, ok, ms FROM probes WHERE ts>=? ORDER BY ts ASC LIMIT 20000", (since,))
+        series: dict[str, list] = {}
+        for r in hist:
+            series.setdefault(r["name"], []).append([r["ts"], r["ok"], r["ms"]])
+        return {"targets": latest, "series": series}
+
+    @app.post("/api/probes/run")
+    def probes_run():
+        """Мгновенный цикл проб (кнопка в UI)."""
+        runner = getattr(app.state, "probe_runner", None)
+        if runner is None:
+            return {"ok": False, "error": "пробер не запущен"}
+        results = runner.run_once()
+        return {"ok": True, "probed": len(results)}
+
     @app.get("/api/params")
     def params():
         sources = _read_json(config.POOL_DATA_DIR / "sources.json") or {}

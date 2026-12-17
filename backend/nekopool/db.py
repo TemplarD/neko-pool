@@ -145,6 +145,20 @@ CREATE TABLE IF NOT EXISTS collector_state(
   key TEXT PRIMARY KEY,
   value TEXT
 );
+
+CREATE TABLE IF NOT EXISTS probes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts REAL NOT NULL,
+  name TEXT NOT NULL,
+  kind TEXT,
+  url TEXT,
+  ok INTEGER NOT NULL,
+  ms REAL,
+  code INTEGER,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_probes_name_ts ON probes(name, ts);
+CREATE INDEX IF NOT EXISTS ix_probes_ts ON probes(ts);
 """
 
 
