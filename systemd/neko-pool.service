@@ -1,0 +1,13 @@
+[Unit]
+Description=NekoPool: наблюдатель за VPN-пулом proxy-pool (метрики, история, аналитика)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/projects/neko-pool/.venv/bin/neko-pool app
+Restart=on-failure
+RestartSec=3
+Environment=NEKOPOOL_PORT=8790
+
+[Install]
+WantedBy=default.target

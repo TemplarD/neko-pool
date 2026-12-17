@@ -1,0 +1,179 @@
+"""FastAPI: read-only API поверх истории SQLite."""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from fastapi import FastAPI, Query
+from fastapi.staticfiles import StaticFiles
+
+from . import config, db
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _rows(sql: str, params=()) -> list[dict]:
+    conn = db.connect(config.db_path())
+    try:
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(title="NekoPool", docs_url="/api/docs", openapi_url="/api/openapi.json")
+
+    @app.get("/api/status")
+    def status():
+        now = time.time()
+        day_ago = now - 86400
+        champ = _read_json(config.POOL_STATE_DIR / "champion.json")
+        services = _read_json(config.POOL_STATE_DIR / "services.json")
+        latest = _rows(
+            """SELECT c1.member, c1.ok, c1.latency_ms, c1.ts FROM checks c1
+               WHERE c1.ts >= ? AND c1.ts = (SELECT MAX(ts) FROM checks c2 WHERE c2.member = c1.member)""",
+            (day_ago,))
+        counts = {
+            "champion_switches_24h": _rows("SELECT COUNT(*) n FROM champion_events WHERE ts>?", (day_ago,))[0]["n"],
+            "rescans_24h": _rows("SELECT COUNT(*) n FROM rescan_events WHERE ts>?", (day_ago,))[0]["n"],
+            "exhausted_24h": _rows("SELECT COUNT(*) n FROM rescan_events WHERE ts>? AND outcome LIKE 'exhausted%'", (day_ago,))[0]["n"],
+            "nodes_total": _rows("SELECT COUNT(*) n FROM nodes")[0]["n"],
+            "subscriptions": _rows("SELECT COUNT(*) n FROM subscriptions")[0]["n"],
+        }
+        return {
+            "now": now,
+            "champion": champ,
+            "members": sorted(latest, key=lambda r: r["member"]),
+            "services": (services or {}).get("members"),
+            "counts": counts,
+        }
+
+    @app.get("/api/checks")
+    def checks(member: str | None = None, hours: float = 24, limit: int = 5000):
+        since = time.time() - hours * 3600
+        if member:
+            rows = _rows("SELECT ts, ok, latency_ms FROM checks WHERE member=? AND ts>=? ORDER BY ts DESC LIMIT ?",
+                         (member, since, limit))
+            return {"member": member, "points": [[r["ts"], r["ok"], r["latency_ms"]] for r in rows]}
+        rows = _rows("SELECT member, ts, ok, latency_ms FROM checks WHERE ts>=? ORDER BY ts ASC LIMIT ?",
+                     (since, limit))
+        series: dict[str, list] = {}
+        for r in rows:
+            series.setdefault(r["member"], []).append([r["ts"], r["ok"], r["latency_ms"]])
+        return {"series": series}
+
+    @app.get("/api/champion-history")
+    def champion_history(hours: float = 24):
+        since = time.time() - hours * 3600
+        return _rows("SELECT ts, member, port, ema_ms FROM champion_events WHERE ts>=? ORDER BY ts ASC LIMIT 5000", (since,))
+
+    @app.get("/api/rescans")
+    def rescans(hours: float = 24, member: str | None = None):
+        since = time.time() - hours * 3600
+        if member:
+            return _rows("SELECT * FROM rescan_events WHERE ts>=? AND member=? ORDER BY ts DESC LIMIT 2000", (since, member))
+        return _rows("SELECT * FROM rescan_events WHERE ts>=? ORDER BY ts DESC LIMIT 2000", (since,))
+
+    @app.get("/api/timeline")
+    def timeline(limit: int = 300, hours: float = 24, kind: str | None = None, member: str | None = None):
+        since = time.time() - hours * 3600
+        queries = [
+            ("champion", "SELECT ts, member, 'champion' AS kind, member || ' → чемпион (порт ' || COALESCE(port, '?') || ', EMA ' || COALESCE(ema_ms, '?') || 'ms)' AS text FROM champion_events"),
+            ("rescan", "SELECT ts, member, 'rescan' AS kind, member || ': ' || outcome || COALESCE(' ' || nodes_passed || '/' || nodes_total || ' нод за ' || duration_s || 'с', '') AS text FROM rescan_events"),
+            ("services", "SELECT ts, member, 'services' AS kind, member || ': ' || COALESCE(ok_n, '?') || '/' || COALESCE(total_n, '?') || COALESCE(' (✗' || failed || ')', '') AS text FROM service_matrix"),
+            ("member", "SELECT ts, COALESCE(member, '') AS member, 'member' AS kind, COALESCE(member, '') || ': ' || kind || COALESCE(' ' || details, '') AS text FROM member_events"),
+        ]
+        events: list[dict] = []
+        for name, sel in queries:
+            if kind and kind != name:
+                continue
+            cond = ["ts >= ?"]
+            params: list = [since]
+            if member:
+                cond.append("member = ?")
+                params.append(member)
+            params.append(limit)
+            events.extend(_rows(f"{sel} WHERE {' AND '.join(cond)} ORDER BY ts DESC LIMIT ?", params))
+        events.sort(key=lambda e: e["ts"], reverse=True)
+        return events[:limit]
+
+    @app.get("/api/subscriptions")
+    def subscriptions():
+        return _rows("SELECT * FROM subscriptions ORDER BY name")
+
+    @app.get("/api/nodes")
+    def nodes(sub: str | None = None, country: str | None = None, q: str | None = None,
+              limit: int = 200, offset: int = 0):
+        where, params = [], []
+        if sub:
+            where.append("sub=?"); params.append(sub)
+        if country:
+            where.append("country=?"); params.append(country)
+        if q:
+            where.append("(tag LIKE ? OR server LIKE ?)"); params.extend([f"%{q}%", f"%{q}%"])
+        w = ("WHERE " + " AND ".join(where)) if where else ""
+        rows = _rows(f"SELECT node_hash, sub, tag, type, server, server_port, country, first_seen, last_seen FROM nodes {w} ORDER BY last_seen DESC LIMIT ? OFFSET ?",
+                     (*params, limit, offset))
+        total = _rows(f"SELECT COUNT(*) n FROM nodes {w}", tuple(params))[0]["n"]
+        return {"total": total, "nodes": rows}
+
+    @app.get("/api/nodes-stats")
+    def nodes_stats():
+        by_country = _rows("SELECT COALESCE(country,'?') country, COUNT(*) n FROM nodes GROUP BY country ORDER BY n DESC LIMIT 30")
+        by_type = _rows("SELECT type, COUNT(*) n FROM nodes GROUP BY type ORDER BY n DESC LIMIT 30")
+        by_sub = _rows("SELECT sub, COUNT(*) n FROM nodes GROUP BY sub ORDER BY sub")
+        return {"by_country": by_country, "by_type": by_type, "by_sub": by_sub}
+
+    @app.get("/api/service-matrix")
+    def service_matrix(hours: float = 24):
+        since = time.time() - hours * 3600
+        return _rows("SELECT ts, member, ok_n, total_n, failed FROM service_matrix WHERE ts>=? ORDER BY ts ASC LIMIT 5000", (since,))
+
+    @app.get("/api/scan-coverage")
+    def scan_coverage():
+        return _rows(
+            """SELECT sub AS member, service, COUNT(*) AS total,
+                       SUM(CASE WHEN ms IS NOT NULL THEN 1 ELSE 0 END) AS ok_n,
+                       AVG(ms) AS avg_ms
+               FROM scan_nodes GROUP BY sub, service ORDER BY sub, service""")
+
+    @app.get("/api/node-scan")
+    def node_scan(q: str = "", limit: int = 100):
+        return _rows(
+            "SELECT sub, node_key, service, ms, ts FROM scan_nodes WHERE node_key LIKE ? ORDER BY sub, node_key, service LIMIT ?",
+            (f"%{q}%", limit))
+
+    @app.get("/api/member-errors")
+    def member_errors(member: str | None = None, hours: float = 24, limit: int = 500):
+        since = time.time() - hours * 3600
+        if member:
+            return _rows("SELECT ts, member, level, tag, message FROM member_log_errors WHERE member=? AND ts>=? ORDER BY ts DESC LIMIT ?",
+                         (member, since, limit))
+        return _rows("SELECT ts, member, level, tag, message FROM member_log_errors WHERE ts>=? ORDER BY ts DESC LIMIT ?", (since, limit))
+
+    @app.get("/api/params")
+    def params():
+        sources = _read_json(config.POOL_DATA_DIR / "sources.json") or {}
+        members = []
+        mdir = config.POOL_DATA_DIR / "members"
+        if mdir.is_dir():
+            for p in sorted(mdir.glob("*.json")):
+                st = p.stat()
+                members.append({"name": p.stem, "size": st.st_size, "mtime": st.st_mtime})
+        pool_json = _read_json(config.POOL_DATA_DIR / "pool.json")
+        return {
+            "sources": sources,
+            "members": members,
+            "pool_json": pool_json,
+            "app": {"port": config.PORT, "retention_days": config.CHECK_RETENTION_DAYS,
+                    "db": str(config.db_path()), "poll_interval": config.POLL_INTERVAL},
+        }
+
+    app.mount("/", StaticFiles(directory=str(config.WEB_DIR), html=True), name="web")
+    return app

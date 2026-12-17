@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>🐱 NekoPool</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand">🐱 NekoPool <span class="sub">наблюдатель за VPN-пулом</span></div>
+  <nav id="nav">
+    <button data-tab="dashboard" class="active">Обзор</button>
+    <button data-tab="timeline">Хроника</button>
+    <button data-tab="nodes">Ноды</button>
+    <button data-tab="subs">Подписки</button>
+    <button data-tab="scan">Скан нод</button>
+    <button data-tab="params">Параметры</button>
+  </nav>
+</header>
+
+<main>
+  <section id="tab-dashboard" class="tab active">
+    <div id="champ-card" class="card champion">—</div>
+    <div id="counters" class="card counters"></div>
+    <h2>Members (24ч)</h2>
+    <div id="members" class="grid"></div>
+    <h2>Матрица сервисов</h2>
+    <div id="services" class="card"></div>
+  </section>
+
+  <section id="tab-timeline" class="tab">
+    <div class="filters">
+      <label>Часов: <input id="tl-hours" type="number" value="24" min="1"></label>
+      <label>Kind:
+        <select id="tl-kind">
+          <option value="">все</option><option value="champion">champion</option>
+          <option value="rescan">rescan</option><option value="services">services</option>
+          <option value="member">member</option>
+        </select>
+      </label>
+      <button id="tl-reload">Обновить</button>
+    </div>
+    <table id="tl-table"><thead><tr><th>Время</th><th>Kind</th><th>Member</th><th>Событие</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-nodes" class="tab">
+    <div class="filters">
+      <input id="nd-q" placeholder="поиск: tag / server">
+      <select id="nd-sub"><option value="">все подписки</option></select>
+      <input id="nd-country" placeholder="страна (FI)" size="6">
+      <button id="nd-reload">Найти</button>
+    </div>
+    <div id="nd-stats" class="grid small"></div>
+    <table id="nd-table"><thead><tr><th>Подписка</th><th>Тег</th><th>Тип</th><th>Сервер</th><th>Порт</th><th>Страна</th></tr></thead><tbody></tbody></table>
+    <div class="pager"><button id="nd-prev">←</button><span id="nd-page"></span><button id="nd-next">→</button></div>
+  </section>
+
+  <section id="tab-subs" class="tab">
+    <table id="subs-table"><thead><tr><th>Имя</th><th>Тип источника</th><th>Путь / URL</th><th>Нод</th><th>Обновлено</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-scan" class="tab">
+    <h2>Покрытие сервисов по нодам (последний глубокий скан)</h2>
+    <table id="scan-cov"><thead><tr><th>Member</th><th>Сервис</th><th>Нод всего</th><th>Доступно</th><th>%</th><th>Ср. ms</th></tr></thead><tbody></tbody></table>
+    <h2>Ошибки member'ов (24ч)</h2>
+    <div class="filters">
+      <select id="me-member"><option value="">все</option></select>
+      <button id="me-reload">Обновить</button>
+    </div>
+    <table id="me-table"><thead><tr><th>Время</th><th>Member</th><th>Level</th><th>Тег ноды</th><th>Сообщение</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-params" class="tab">
+    <pre id="params-pre" class="card">…</pre>
+  </section>
+</main>
+
+<footer>neko-pool v0.1 · read-only · <span id="foot-status"></span></footer>
+<script src="app.js"></script>
+</body>
+</html>
