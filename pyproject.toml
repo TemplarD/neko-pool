@@ -15,6 +15,7 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 neko-pool = "nekopool.cli:main"
+neko-pool-mcp = "nekopool.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["backend"]
