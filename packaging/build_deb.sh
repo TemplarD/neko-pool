@@ -30,7 +30,7 @@ mkdir -p "$STAGE/DEBIAN" "$STAGE/opt/neko-pool" \
 # 1. Изолированный venv с пакетом и зависимостями
 "$PY" -m venv "$STAGE/opt/neko-pool/venv"
 "$STAGE/opt/neko-pool/venv/bin/pip" install --quiet --disable-pip-version-check \
-    --no-cache-dir "$REPO"
+    "$REPO"
 
 # 2. Чиним shebang'и скриптов venv (создавались для staging-пути)
 grep -rlI -- "$STAGE" "$STAGE/opt/neko-pool/venv/bin" 2>/dev/null | while read -r f; do
