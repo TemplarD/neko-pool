@@ -1,0 +1,537 @@
+"""Умный выбор: сервис/сайт → лучшая нода и подписка.
+
+- smart_targets: цели (сервисы из pool.json + свои сайты) с URL для пробы и hosts для роутинга
+- проба: Clash API member'ов — delay-тест нод с URL цели (минимальный ms = лучшая)
+- smart_best: лучшая нода по каждому member'у, smart_assign: применённое назначение
+- site_hits: частота сайтов (пишет smart-фронт)
+- применение: PUT /proxies/proxy {"name": node} на выбранном member'е
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+from . import config, control
+
+#: Домены известных сервисов (для роутинга «сервис → member»)
+SERVICE_HOSTS = {
+    "youtube": ["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com",
+                "youtubei.googleapis.com", "youtube-nocookie.com"],
+    "instagram": ["instagram.com", "cdninstagram.com", "facebook.com", "fbcdn.net", "fbsbx.com"],
+    "twitch": ["twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "ext-twitch.tv"],
+    "patreon": ["patreon.com", "patreonusercontent.com"],
+    "boosty": ["boosty.to", "boosty.to"],
+    "tiktok": ["tiktok.com", "tiktokcdn.com", "tiktokv.com", "byteoversea.com", "musical.ly"],
+    "telegram": ["telegram.org", "t.me", "telegram.me", "telesco.pe", "cdn-telegram.org"],
+    "discord": ["discord.com", "discord.gg", "discordapp.com", "discordapp.net"],
+    "twitter": ["twitter.com", "x.com", "twimg.com"],
+    "x": ["twitter.com", "x.com", "twimg.com"],
+    "openai": ["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com"],
+    "claude": ["claude.ai", "anthropic.com"],
+    "github": ["github.com", "githubusercontent.com"],
+    "spotify": ["spotify.com", "scdn.co", "spotifycdn.com"],
+    "netflix": ["netflix.com", "nflxvideo.net", "nflximg.net"],
+}
+
+#: Опорный URL для «живого» скана нод (когда нет кэша глубокого скана)
+ALIVE_URL = "https://www.gstatic.com/generate_204"
+ALIVE_TTL = 3600.0
+
+
+class SmartError(Exception):
+    """Ошибка умного выбора."""
+
+
+# ---------------- цели ----------------
+
+def hosts_from_url(url: str) -> list[str]:
+    """youtube.com из https://www.youtube.com → ['youtube.com', 'www.youtube.com']."""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if not host:
+        return []
+    parts = host.split(".")
+    base = ".".join(parts[-2:]) if len(parts) >= 2 else host
+    return sorted({base, host}) if base != host else [host]
+
+
+def _target_hosts(name: str, url: str) -> list[str]:
+    return SERVICE_HOSTS.get(name) or hosts_from_url(url)
+
+
+def ensure_targets(conn) -> None:
+    """Добавить/обновить цели из pool.json['services']."""
+    pool = control.load_pool()
+    for svc in pool.get("services") or []:
+        if not isinstance(svc, dict):
+            continue
+        name = str(svc.get("name") or "").strip().lower()
+        url = str(svc.get("url") or "").strip()
+        if not name or not url:
+            continue
+        hosts = ",".join(_target_hosts(name, url))
+        row = conn.execute("SELECT hosts FROM smart_targets WHERE name=?", (name,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO smart_targets(name,url,hosts,kind,enabled,ts) VALUES(?,?,?,?,1,?)",
+                (name, url, hosts, "service", time.time()))
+        elif not (row["hosts"] or "").strip() or row["hosts"] != hosts:
+            conn.execute("UPDATE smart_targets SET hosts=?, url=? WHERE name=?", (hosts, url, name))
+    conn.commit()
+
+
+def list_targets(conn) -> list[dict]:
+    rows = conn.execute("""
+        SELECT t.name, t.url, t.hosts, t.kind, t.enabled, t.ts,
+               a.member AS assign_member, a.node AS assign_node, a.ms AS assign_ms, a.ts AS assign_ts
+        FROM smart_targets t LEFT JOIN smart_assign a ON a.target = t.name
+        ORDER BY t.kind, t.name""").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["enabled"] = bool(d["enabled"])
+        d["host_list"] = [h for h in (d.get("hosts") or "").split(",") if h]
+        best = conn.execute(
+            "SELECT member, node, ms, ts FROM smart_best WHERE target=? ORDER BY ms ASC",
+            (r["name"],)).fetchall()
+        d["best"] = [dict(b) for b in best]
+        out.append(d)
+    return out
+
+
+def add_target(conn, name: str, url: str = "", hosts: str | list[str] | None = None,
+               kind: str = "site") -> dict:
+    name = (name or "").strip().lower()
+    if not control.NAME_RE.match(name):
+        raise SmartError("имя цели: строчные латинские буквы/цифры/_- (до 24 символов)")
+    url = (url or "").strip()
+    if not url and not hosts:
+        raise SmartError("нужен URL или домен цели")
+    if isinstance(hosts, (list, tuple)):
+        hosts = ",".join(str(h).strip().lower() for h in hosts if str(h).strip())
+    hosts = (hosts or "").strip().lower() or ",".join(hosts_from_url(url))
+    if not url:
+        url = "https://" + hosts.split(",")[0].strip() + "/"
+    if conn.execute("SELECT 1 FROM smart_targets WHERE name=?", (name,)).fetchone():
+        raise SmartError(f"цель '{name}' уже существует")
+    conn.execute("INSERT INTO smart_targets(name,url,hosts,kind,enabled,ts) VALUES(?,?,?,?,1,?)",
+                 (name, url, hosts, kind, time.time()))
+    conn.commit()
+    return {"name": name, "url": url, "hosts": hosts, "kind": kind}
+
+
+def remove_target(conn, name: str) -> dict:
+    cur = conn.execute("DELETE FROM smart_targets WHERE name=? AND kind='site'", (name,))
+    conn.execute("DELETE FROM smart_best WHERE target=?", (name,))
+    conn.execute("DELETE FROM smart_assign WHERE target=?", (name,))
+    conn.commit()
+    if cur.rowcount == 0:
+        raise SmartError(f"цель '{name}' не найдена (сервисы из pool.json не удаляются)")
+    return {"name": name, "removed": True}
+
+
+def set_target_enabled(conn, name: str, enabled: bool) -> dict:
+    cur = conn.execute("UPDATE smart_targets SET enabled=? WHERE name=?", (1 if enabled else 0, name))
+    conn.commit()
+    if cur.rowcount == 0:
+        raise SmartError(f"цель '{name}' не найдена")
+    return {"name": name, "enabled": bool(enabled)}
+
+
+# ---------------- Clash API ----------------
+
+def _clash_get(port: int, path: str, timeout: float = 6.0):
+    with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}{path}", timeout=timeout) as r:
+        return json.load(r)
+
+
+def clash_nodes(clash_port: int, selector: str = "proxy") -> tuple[list[str], str | None]:
+    d = _clash_get(clash_port, f"/proxies/{urllib.parse.quote(selector, safe='')}", timeout=5)
+    nodes = [n for n in (d.get("all") or []) if isinstance(n, str)]
+    return nodes, d.get("now")
+
+
+def clash_delay(clash_port: int, node: str, url: str, timeout_ms: int = 4000) -> int | None:
+    q = urllib.parse.urlencode({"timeout": int(timeout_ms), "url": url})
+    path = f"/proxies/{urllib.parse.quote(node, safe='')}/delay?{q}"
+    try:
+        d = _clash_get(clash_port, path, timeout=timeout_ms / 1000.0 + 4)
+    except Exception:
+        return None
+    ms = d.get("delay")
+    return int(ms) if isinstance(ms, (int, float)) else None
+
+
+def clash_set_selector(clash_port: int, node: str, selector: str = "proxy") -> bool:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{int(clash_port)}/proxies/{urllib.parse.quote(selector, safe='')}",
+        data=json.dumps({"name": node}).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="PUT")
+    try:
+        urllib.request.urlopen(req, timeout=5).read()
+        return True
+    except Exception:
+        return False
+
+
+# ---------------- кандидаты нод ----------------
+
+_scan_cache: dict = {"mtime": None, "data": {}}
+
+
+def _scan_data() -> dict:
+    p = config.POOL_STATE_DIR / "services-scan.json"
+    try:
+        m = p.stat().st_mtime
+    except OSError:
+        return {}
+    if _scan_cache.get("mtime") != m:
+        try:
+            _scan_cache["data"] = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _scan_cache["data"] = {}
+        _scan_cache["mtime"] = m
+    return _scan_cache.get("data") or {}
+
+
+def scan_candidates(member: str, target_name: str | None = None) -> list[str]:
+    """Топ-ноды member'а из последнего глубокого скана (по минимальному ms)."""
+    data = _scan_data()
+    m = (data.get("members") or {}).get(member) or {}
+    svcs = m.get("services") or {}
+    if not svcs:
+        return []
+    chosen = {}
+    if target_name and target_name in svcs:
+        chosen = svcs.get(target_name) or {}
+    if not chosen:
+        for nodes_map in svcs.values():
+            for node, ms in (nodes_map or {}).items():
+                if ms is None:
+                    continue
+                if node not in chosen or ms < chosen[node]:
+                    chosen[node] = ms
+    good = sorted(((n, ms) for n, ms in chosen.items() if ms is not None), key=lambda t: t[1])
+    return [n for n, _ in good[:40]]
+
+
+def ensure_member_alive(conn, member: str, clash_port: int, ttl: float = ALIVE_TTL,
+                        timeout_ms: int = 2500) -> int:
+    """Живой delay-скан всех нод member'а (если в кэше member_nodes устарело)."""
+    row = conn.execute("SELECT MAX(ts) FROM member_nodes WHERE member=?", (member,)).fetchone()
+    if row and row[0] and time.time() - float(row[0]) < ttl:
+        return 0
+    try:
+        nodes, _ = clash_nodes(clash_port)
+    except Exception:
+        return 0
+    if not nodes:
+        return 0
+    t0 = time.time()
+
+    def probe(node):
+        return node, clash_delay(clash_port, node, ALIVE_URL, timeout_ms)
+
+    with ThreadPoolExecutor(max_workers=32) as ex:
+        results = list(ex.map(probe, nodes))
+    now = time.time()
+    conn.executemany(
+        "INSERT OR REPLACE INTO member_nodes(member, node, delay_ms, ts) VALUES(?,?,?,?)",
+        [(member, n, ms, now) for n, ms in results])
+    conn.commit()
+    return len([1 for _, ms in results if ms is not None])
+
+
+def _candidates(conn, target_name: str, member: str, clash_port: int, out: list[str], top_n: int) -> list[str]:
+    """Кандидаты для пробы цели: прошлые лучшие → скан-кэш → живой скан."""
+    if out:
+        return out[:top_n]
+    prev = conn.execute(
+        "SELECT node FROM smart_best WHERE target=? AND member=? ORDER BY ms ASC",
+        (target_name, member)).fetchall()
+    cands = [r["node"] for r in prev if r["node"]]
+    if not cands:
+        cands = scan_candidates(member, target_name)
+    if not cands:
+        ensure_member_alive(conn, member, clash_port)
+        rows = conn.execute(
+            "SELECT node FROM member_nodes WHERE member=? AND delay_ms IS NOT NULL ORDER BY delay_ms ASC LIMIT 30",
+            (member,)).fetchall()
+        cands = [r["node"] for r in rows]
+    return cands[:top_n]
+
+
+# ---------------- выбор и назначение ----------------
+
+def pick_best(conn, target: str, top_k: int | None = None, timeout_ms: int = 4000) -> dict:
+    """Проверить кандидатов по URL цели через Clash API и выбрать лучшую ноду."""
+    row = conn.execute("SELECT * FROM smart_targets WHERE name=?", (target,)).fetchone()
+    if row is None:
+        raise SmartError(f"цель '{target}' не найдена")
+    url = row["url"] or ""
+    if not url:
+        raise SmartError(f"у цели '{target}' нет URL")
+    top_k = int(top_k or control.settings().get("smart_top_k") or 5)
+    subs = {s["name"]: s for s in control.list_subscriptions() if s["enabled"]}
+    if not subs:
+        raise SmartError("нет активных подписок")
+
+    # 1) кандидаты (может писать в БД member_nodes) — строго в основном потоке
+    plan: list[tuple[str, int, list[str]]] = []
+    for name, sub in subs.items():
+        clash_port = int(sub.get("clash_port") or 0)
+        if not clash_port:
+            continue
+        cands = _candidates(conn, target, name, clash_port, [], top_k)
+        plan.append((name, clash_port, list(dict.fromkeys(cands))[:top_k]))
+
+    # 2) параллельные delay-пробы (без обращения к БД из воркеров)
+    jobs = [(name, clash_port, node) for name, clash_port, cands in plan for node in cands]
+
+    def pr(job):
+        name, clash_port, node = job
+        return job, clash_delay(clash_port, node, url, timeout_ms)
+
+    results_by_member: dict[str, list] = {name: [] for name, _, _ in plan}
+    if jobs:
+        with ThreadPoolExecutor(max_workers=min(32, len(jobs))) as ex:
+            for (name, _cp, node), ms in ex.map(pr, jobs):
+                results_by_member[name].append((node, ms))
+
+    # 3) итоги и запись — в основном потоке
+    per_member: list[dict] = []
+    now = time.time()
+    for name, _cp, cands in plan:
+        results = results_by_member.get(name) or []
+        ok = sorted(((n, ms) for n, ms in results if ms is not None), key=lambda t: t[1])
+        entry = {"member": name, "checked": len(results),
+                 "live": sum(1 for _, ms in results if ms is not None)}
+        if ok:
+            entry.update(node=ok[0][0], ms=ok[0][1])
+            conn.execute(
+                "INSERT OR REPLACE INTO smart_best(target, member, node, ms, ts) VALUES(?,?,?,?,?)",
+                (target, name, ok[0][0], ok[0][1], now))
+        per_member.append(entry)
+    conn.commit()
+    alive = [e for e in per_member if e.get("node")]
+    alive.sort(key=lambda e: e["ms"])
+    best = {"member": alive[0]["member"], "node": alive[0]["node"], "ms": alive[0]["ms"]} if alive else None
+    return {"target": target, "url": url, "best": best, "per_member": per_member, "ts": now}
+
+
+def assign(conn, target: str, member: str, node: str, ms: int | None = None) -> dict:
+    """Применить назначение: переключить селектор member'а на node и запомнить."""
+    subs = {s["name"]: s for s in control.list_subscriptions()}
+    if member not in subs:
+        raise SmartError(f"member '{member}' не найден")
+    clash_port = int(subs[member].get("clash_port") or 0)
+    if not clash_port:
+        raise SmartError(f"у member '{member}' нет clash_port")
+    ok = clash_set_selector(clash_port, node)
+    if not ok:
+        raise SmartError(f"Clash API member'а {member} не принял переключение на '{node}'")
+    now = time.time()
+    conn.execute(
+        "INSERT OR REPLACE INTO smart_assign(target, member, node, ms, ts) VALUES(?,?,?,?,?)",
+        (target, member, node, ms, now))
+    conn.commit()
+    return {"target": target, "member": member, "node": node, "ms": ms, "ts": now}
+
+
+def auto_assign(conn, target: str, pick: dict | None = None) -> dict | None:
+    """Выбрать лучшую ноду и назначить, избегая конфликтов member'ов."""
+    p = pick or pick_best(conn, target)
+    alive = [e for e in (p.get("per_member") or []) if e.get("node")]
+    if not alive:
+        return None
+    alive.sort(key=lambda e: e["ms"])
+    busy = {r["member"] for r in conn.execute(
+        "SELECT member FROM smart_assign WHERE target<>?", (target,)).fetchall()}
+    champ = None
+    try:
+        cj = json.loads((config.POOL_STATE_DIR / "champion.json").read_text(encoding="utf-8"))
+        champ = cj.get("name")
+    except (OSError, ValueError):
+        pass
+
+    def rank(e):
+        return (1 if e["member"] in busy else 0,
+                1 if e["member"] == champ else 0,
+                e["ms"])
+    chosen = sorted(alive, key=rank)[0]
+    return assign(conn, target, chosen["member"], chosen["node"], chosen["ms"])
+
+
+def clear_assignment(conn, target: str) -> dict:
+    cur = conn.execute("DELETE FROM smart_assign WHERE target=?", (target,))
+    conn.commit()
+    return {"target": target, "cleared": bool(cur.rowcount)}
+
+
+# ---------------- роутинг для smart-фронта ----------------
+
+def routes(conn) -> list[tuple[str, int, str]]:
+    """[(host_suffix, mixed_port, target)] — отсортировано от длинных суффиксов к коротким."""
+    subs = {s["name"]: s for s in control.list_subscriptions()}
+    rows = conn.execute("""
+        SELECT t.hosts, a.target, a.member
+        FROM smart_targets t JOIN smart_assign a ON a.target = t.name
+        WHERE t.enabled = 1""").fetchall()
+    out = []
+    for r in rows:
+        sub = subs.get(r["member"])
+        if not sub or not sub.get("mixed_port"):
+            continue
+        for host in (r["hosts"] or "").split(","):
+            host = host.strip().lower()
+            if host:
+                out.append((host, int(sub["mixed_port"]), r["target"]))
+    out.sort(key=lambda t: len(t[0]), reverse=True)
+    return out
+
+
+def match_host(routes_list: list[tuple[str, int, str]], host: str) -> int | None:
+    host = (host or "").strip().lower().rstrip(".")
+    if not host:
+        return None
+    for suffix, port, _ in routes_list:
+        if host == suffix or host.endswith("." + suffix):
+            return port
+    return None
+
+
+# ---------------- частота сайтов ----------------
+
+class HitCounter:
+    """Буфер обращений по хостам: add() из потоков фронта, flush() — в SQLite."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {}
+
+    def add(self, host: str) -> None:
+        host = (host or "").strip().lower().rstrip(".")
+        if host.startswith("www."):
+            host = host[4:]
+        if not host:
+            return
+        with self._lock:
+            self._counts[host] = self._counts.get(host, 0) + 1
+
+    def flush(self, conn) -> int:
+        with self._lock:
+            counts, self._counts = self._counts, {}
+        if not counts:
+            return 0
+        now = time.time()
+        conn.executemany(
+            """INSERT INTO site_hits(host, hits, first_ts, last_ts) VALUES(?,?,?,?)
+               ON CONFLICT(host) DO UPDATE SET hits = hits + excluded.hits,
+                 last_ts = excluded.last_ts""",
+            [(h, n, now, now) for h, n in counts.items()])
+        conn.commit()
+        return len(counts)
+
+
+def frequent_sites(conn, limit: int = 50, min_hits: int = 1) -> list[dict]:
+    rows = conn.execute(
+        "SELECT host, hits, first_ts, last_ts FROM site_hits WHERE hits>=? ORDER BY hits DESC LIMIT ?",
+        (int(min_hits), int(limit))).fetchall()
+    return [dict(r) for r in rows]
+
+
+def reset_site_hits(conn) -> None:
+    conn.execute("DELETE FROM site_hits")
+    conn.commit()
+
+
+# ---------------- фоновый раннер ----------------
+
+class SmartRunner(threading.Thread):
+    """Фон: обновляет цели, по интервалу перепроверяет лучшие ноды и назначения."""
+
+    def __init__(self, conn, interval: float | None = None, hits: HitCounter | None = None,
+                 tick_cb=None):
+        super().__init__(name="smart-runner", daemon=True)
+        self.conn = conn
+        self.interval = float(interval or control.settings().get("smart_interval_sec") or 300)
+        self.hits = hits or HitCounter()
+        self.tick_cb = tick_cb
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._force: set[str] = set()
+        self._lock = threading.Lock()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+
+    def request_pick(self, target: str) -> None:
+        with self._lock:
+            self._force.add(target)
+        self._wake.set()
+
+    def run_once(self, force: bool = False) -> dict:
+        ensure_targets(self.conn)
+        self.hits.flush(self.conn)
+        st = control.settings()
+        summary = {"enabled": bool(st.get("smart_enabled")), "picked": [], "assigned": []}
+        if not st.get("smart_enabled"):
+            return summary
+        rows = self.conn.execute("SELECT name FROM smart_targets WHERE enabled=1").fetchall()
+        with self._lock:
+            forced, self._force = self._force, set()
+        for r in rows:
+            t = r["name"]
+            if not force and t not in forced:
+                row = self.conn.execute(
+                    "SELECT MAX(ts) FROM smart_best WHERE target=?", (t,)).fetchone()
+                if row and row[0] and time.time() - float(row[0]) < self.interval:
+                    continue
+            try:
+                p = pick_best(self.conn, t)
+            except Exception as e:  # не роняем цикл
+                summary.setdefault("errors", []).append(f"{t}: {e}")
+                continue
+            summary["picked"].append({"target": t, "best": p.get("best")})
+            if st.get("smart_enabled"):
+                cur = self.conn.execute(
+                    "SELECT member, node FROM smart_assign WHERE target=?", (t,)).fetchone()
+                best = p.get("best")
+                if best and (cur is None or cur["member"] != best["member"] or cur["node"] != best["node"]):
+                    try:
+                        auto_assign(self.conn, t, p)
+                        summary["assigned"].append({"target": t, **best})
+                    except Exception as e:
+                        summary.setdefault("errors", []).append(f"{t} assign: {e}")
+        return summary
+
+    def run(self) -> None:
+        last_flush = time.time()
+        while not self._stop.is_set():
+            try:
+                if self.tick_cb is not None:
+                    self.tick_cb()
+            except Exception:
+                pass
+            try:
+                force = bool(self._force)
+                self.run_once(force=force)
+            except Exception as e:
+                import sys
+                print(f"[neko-pool] smart runner error: {e}", file=sys.stderr)
+            timeout = 5.0
+            self._wake.wait(timeout)
+            self._wake.clear()
+            if time.time() - last_flush > 10:
+                try:
+                    self.hits.flush(self.conn)
+                except Exception:
+                    pass
+                last_flush = time.time()

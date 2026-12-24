@@ -9,7 +9,7 @@ from fastapi import Body, FastAPI, Query
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, control, db
+from . import config, control, db, smart
 from .control import ControlError
 
 
@@ -85,6 +85,136 @@ def create_app() -> FastAPI:
     def control_hiddify():
         return {"detected": control.detect_hiddify(), "run": control.hiddify_path_for_run(),
                 "configured": control.settings().get("hiddify_bin") or ""}
+
+    # ---------- умный выбор: сервис/сайт → лучшая нода ----------
+
+    def _safe(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (ControlError, smart.SmartError) as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+
+    def _smart_db():
+        return db.connect(config.db_path())
+
+    def _smart_service():
+        return getattr(app.state, "smart_service", None)
+
+    @app.get("/api/smart")
+    def smart_state():
+        conn = _smart_db()
+        try:
+            smart.ensure_targets(conn)
+            svc = _smart_service()
+            return {
+                "service": svc.status() if svc else {},
+                "targets": smart.list_targets(conn),
+                "sites": smart.frequent_sites(conn, limit=30, min_hits=1),
+                "threshold": control.settings().get("auto_site_threshold"),
+                "routes": [{"suffix": s, "port": p, "target": t} for s, p, t in smart.routes(conn)],
+            }
+        finally:
+            conn.close()
+
+    @app.post("/api/smart/enabled")
+    def smart_enabled(payload: dict = Body(...)):
+        def do():
+            val = control.save_settings({"smart_enabled": bool(payload.get("enabled"))})
+            svc = _smart_service()
+            if svc:
+                svc.sync_front()
+            return {"ok": True, "enabled": val["smart_enabled"],
+                    "service": svc.status() if svc else {}}
+        return _safe(do)
+
+    @app.post("/api/smart/targets")
+    def smart_add_target(payload: dict = Body(...)):
+        def do():
+            conn = _smart_db()
+            try:
+                return smart.add_target(conn, payload.get("name", ""), payload.get("url", ""),
+                                        payload.get("hosts"))
+            finally:
+                conn.close()
+        return _safe(do)
+
+    @app.delete("/api/smart/targets/{name}")
+    def smart_del_target(name: str):
+        def do():
+            conn = _smart_db()
+            try:
+                return smart.remove_target(conn, name)
+            finally:
+                conn.close()
+        return _safe(do)
+
+    @app.post("/api/smart/targets/{name}/enabled")
+    def smart_target_enabled(name: str, payload: dict = Body(...)):
+        def do():
+            conn = _smart_db()
+            try:
+                return smart.set_target_enabled(conn, name, bool(payload.get("enabled", True)))
+            finally:
+                conn.close()
+        return _safe(do)
+
+    @app.post("/api/smart/pick")
+    def smart_pick(payload: dict = Body(...)):
+        def do():
+            conn = _smart_db()
+            try:
+                target = payload.get("target") or ""
+                p = smart.pick_best(conn, target)
+                if payload.get("apply") and p.get("best"):
+                    a = smart.auto_assign(conn, target, p)
+                    p["assigned"] = a
+                    svc = _smart_service()
+                    if svc and svc.front is not None:
+                        svc.front._routes_cache = (0.0, [])
+                return p
+            finally:
+                conn.close()
+        return _safe(do)
+
+    @app.post("/api/smart/assign")
+    def smart_assign(payload: dict = Body(...)):
+        def do():
+            conn = _smart_db()
+            try:
+                return smart.assign(conn, payload.get("target", ""), payload.get("member", ""),
+                                    payload.get("node", ""), payload.get("ms"))
+            finally:
+                conn.close()
+        return _safe(do)
+
+    @app.post("/api/smart/assign/clear")
+    def smart_assign_clear(payload: dict = Body(...)):
+        conn = _smart_db()
+        try:
+            return smart.clear_assignment(conn, payload.get("target", ""))
+        finally:
+            conn.close()
+
+    @app.get("/api/smart/sites")
+    def smart_sites(limit: int = 50, min_hits: int = 1):
+        conn = _smart_db()
+        try:
+            return {"sites": smart.frequent_sites(conn, limit=limit, min_hits=min_hits),
+                    "threshold": control.settings().get("auto_site_threshold")}
+        finally:
+            conn.close()
+
+    @app.post("/api/smart/reset-sites")
+    def smart_reset_sites():
+        conn = _smart_db()
+        try:
+            smart.reset_site_hits(conn)
+            svc = _smart_service()
+            if svc:
+                svc.hits._counts = {}
+            return {"ok": True}
+        finally:
+            conn.close()
 
     @app.get("/api/status")
     def status():

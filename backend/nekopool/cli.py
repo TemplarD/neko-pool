@@ -134,11 +134,16 @@ def cmd_app() -> int:
     tp.start()
     app = create_app()
     app.state.probe_runner = prober
+    from .smart_front import SmartService
+    smart_service = SmartService(conn)
+    smart_service.start()
+    app.state.smart_service = smart_service
     try:
         uvicorn.run(app, host="127.0.0.1", port=config.PORT, log_level="warning")
     finally:
         collector.stop()
         prober.stop()
+        smart_service.stop()
     return 0
 
 
@@ -207,6 +212,53 @@ def cmd_hiddify() -> int:
     return 0
 
 
+def cmd_smart(args) -> int:
+    from . import smart as smart_mod
+    conn = _open()
+    try:
+        if args.action in ("enable", "disable"):
+            control.save_settings({"smart_enabled": args.action == "enable"})
+            print(f"умный выбор: {args.action}d (фронт поднимется в течение ~5с)")
+        elif args.action == "sites":
+            for s in smart_mod.frequent_sites(conn, limit=50):
+                print(f"{s['hits']:>6}  {s['host']}")
+        elif args.action == "targets":
+            smart_mod.ensure_targets(conn)
+            for t in smart_mod.list_targets(conn):
+                a = t.get("assign_member")
+                line = f"{'✓' if t['enabled'] else '·'} {t['name']:<12} {t['url']}"
+                if a:
+                    line += f"  → {a}:{t['assign_node']} ({t.get('assign_ms')}ms)"
+                print(line)
+        elif args.action == "pick":
+            if not args.name:
+                print("нужно имя цели: neko-pool smart pick youtube [--apply]", file=sys.stderr)
+                return 2
+            p = smart_mod.pick_best(conn, args.name)
+            for e in p["per_member"]:
+                if e.get("node"):
+                    print(f"  {e['member']:<6} {e['node']}  {e['ms']}ms  (проверено {e['checked']}, живых {e['live']})")
+                else:
+                    print(f"  {e['member']:<6} — нет живых (проверено {e['checked']})")
+            b = p.get("best")
+            print(f"лучшая: {b['member']}:{b['node']} ({b['ms']}ms)" if b else "лучшая: не найдена")
+            if args.apply and b:
+                a = smart_mod.auto_assign(conn, args.name, p)
+                print(f"назначено: {a['target']} → {a['member']}:{a['node']} ({a['ms']}ms)")
+        elif args.action == "assign":
+            if not (args.name and args.member and args.node):
+                print("формат: neko-pool smart assign TARGET MEMBER NODE", file=sys.stderr)
+                return 2
+            r = smart_mod.assign(conn, args.name, args.member, args.node)
+            print(f"✓ {r['target']} → {r['member']}:{r['node']}")
+    except (control.ControlError, smart_mod.SmartError) as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    return 0
+
+
 def cmd_tray() -> int:
     from .tray import run_tray
     return run_tray()
@@ -235,6 +287,14 @@ def main(argv=None) -> int:
                     default="state")
 
     sub.add_parser("hiddify", help="показать найденный HiddifyCli")
+
+    sm = sub.add_parser("smart", help="умный выбор: targets | pick | assign | enable | disable | sites")
+    sm.add_argument("action", choices=["targets", "pick", "assign", "enable", "disable", "sites"])
+    sm.add_argument("name", nargs="?")
+    sm.add_argument("member", nargs="?")
+    sm.add_argument("node", nargs="?")
+    sm.add_argument("--apply", action="store_true", help="сразу назначить лучшую ноду")
+
     args = ap.parse_args(argv)
     if args.cmd == "app":
         return cmd_app()
@@ -254,6 +314,8 @@ def main(argv=None) -> int:
         return cmd_pool(args)
     if args.cmd == "hiddify":
         return cmd_hiddify()
+    if args.cmd == "smart":
+        return cmd_smart(args)
     return 2
 
 

@@ -159,6 +159,44 @@ CREATE TABLE IF NOT EXISTS probes(
 );
 CREATE INDEX IF NOT EXISTS ix_probes_name_ts ON probes(name, ts);
 CREATE INDEX IF NOT EXISTS ix_probes_ts ON probes(ts);
+
+-- умный выбор: цели (сервисы/сайты), лучшие ноды, назначения, частота сайтов
+CREATE TABLE IF NOT EXISTS smart_targets(
+  name TEXT PRIMARY KEY,
+  url TEXT,
+  hosts TEXT,
+  kind TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  ts REAL
+);
+CREATE TABLE IF NOT EXISTS smart_best(
+  target TEXT NOT NULL,
+  member TEXT NOT NULL,
+  node TEXT NOT NULL,
+  ms INTEGER,
+  ts REAL NOT NULL,
+  PRIMARY KEY(target, member)
+);
+CREATE TABLE IF NOT EXISTS smart_assign(
+  target TEXT PRIMARY KEY,
+  member TEXT NOT NULL,
+  node TEXT NOT NULL,
+  ms INTEGER,
+  ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS site_hits(
+  host TEXT PRIMARY KEY,
+  hits INTEGER NOT NULL DEFAULT 0,
+  first_ts REAL,
+  last_ts REAL
+);
+CREATE TABLE IF NOT EXISTS member_nodes(
+  member TEXT NOT NULL,
+  node TEXT NOT NULL,
+  delay_ms INTEGER,
+  ts REAL,
+  PRIMARY KEY(member, node)
+);
 """
 
 

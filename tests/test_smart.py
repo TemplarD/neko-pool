@@ -1,0 +1,371 @@
+"""Тесты умного выбора: Clash API (мок), pick_best, assign, routes, smart-фронт."""
+import json
+import socket
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+
+import pytest
+
+from nekopool import config, db, smart
+from nekopool.smart_front import SmartFront
+
+
+class ClashMock:
+    """Мини-Clash API: /proxies/proxy (GET/PUT) и /proxies/{node}/delay."""
+
+    def __init__(self, delays: dict[str, int]):
+        self.delays = dict(delays)
+        self.now = next(iter(self.delays), None)
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, obj=None):
+                body = json.dumps(obj).encode() if obj is not None else b""
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                path = urllib.parse.urlparse(self.path).path
+                if path == "/proxies/proxy":
+                    return self._send(200, {"type": "Selector", "now": outer.now,
+                                            "all": list(outer.delays)})
+                if path.startswith("/proxies/") and path.endswith("/delay"):
+                    node = urllib.parse.unquote(path[len("/proxies/"):-len("/delay")])
+                    ms = outer.delays.get(node)
+                    if ms is None:
+                        return self._send(503, {"message": "timeout"})
+                    return self._send(200, {"delay": ms})
+                self._send(404, {"message": "not found"})
+
+            def do_PUT(self):
+                path = urllib.parse.urlparse(self.path).path
+                n = int(self.headers.get("Content-Length") or 0)
+                data = json.loads(self.rfile.read(n) or b"{}")
+                if path == "/proxies/proxy":
+                    if data.get("name") in outer.delays:
+                        outer.now = data["name"]
+                        return self._send(204)
+                    return self._send(400, {"message": "bad node"})
+                self._send(404, {"message": "not found"})
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    pool_data = tmp_path / "proxy-pool"
+    state = tmp_path / "state"
+    app = tmp_path / "app"
+    for d in (pool_data / "members", state, app):
+        d.mkdir(parents=True)
+    monkeypatch.setattr(config, "POOL_DATA_DIR", pool_data)
+    monkeypatch.setattr(config, "POOL_STATE_DIR", state)
+    monkeypatch.setattr(config, "APP_DATA_DIR", app)
+    clash_a = ClashMock({"a1": 300, "a2": 150})
+    clash_b = ClashMock({"b1": 120, "b2": 90})
+    pool = {
+        "front_port": 12335,
+        "members": [
+            {"name": "a", "config": str(pool_data / "members" / "a.json"),
+             "mixed_port": 12341, "clash_port": clash_a.port, "enabled": True},
+            {"name": "b", "config": str(pool_data / "members" / "b.json"),
+             "mixed_port": 12342, "clash_port": clash_b.port, "enabled": True},
+        ],
+        "services": [{"name": "youtube", "url": "https://www.youtube.com"}],
+    }
+    (pool_data / "pool.json").write_text(json.dumps(pool))
+    (state / "champion.json").write_text(json.dumps(
+        {"port": 12341, "name": "a", "ms": 10, "ts": time.time()}))
+    conn = db.connect(app / "history.db")
+    yield SimpleNamespace(conn=conn, clash_a=clash_a, clash_b=clash_b, pool_data=pool_data,
+                          state=state, app=app)
+    conn.close()
+    clash_a.close()
+    clash_b.close()
+
+
+def test_hosts_from_url():
+    assert smart.hosts_from_url("https://www.youtube.com/watch") == ["www.youtube.com", "youtube.com"]
+    assert smart.hosts_from_url("https://example.com") == ["example.com"]
+    assert smart.hosts_from_url("not a url") == []
+    assert "youtube.com" in smart.SERVICE_HOSTS["youtube"]
+
+
+def test_ensure_targets(env):
+    smart.ensure_targets(env.conn)
+    rows = smart.list_targets(env.conn)
+    assert len(rows) == 1 and rows[0]["name"] == "youtube"
+    assert "youtube.com" in rows[0]["host_list"] and rows[0]["kind"] == "service"
+    # повторный вызов не дублирует
+    smart.ensure_targets(env.conn)
+    assert len(smart.list_targets(env.conn)) == 1
+
+
+def test_pick_best_selects_fastest(env):
+    smart.ensure_targets(env.conn)
+    p = smart.pick_best(env.conn, "youtube")
+    assert p["best"] == {"member": "b", "node": "b2", "ms": 90}
+    per = {e["member"]: e for e in p["per_member"]}
+    assert per["a"]["node"] == "a2" and per["a"]["ms"] == 150
+    rows = env.conn.execute("SELECT member, node, ms FROM smart_best WHERE target='youtube' ORDER BY ms").fetchall()
+    assert [r["member"] for r in rows] == ["b", "a"]
+
+
+def test_assign_sets_selector_and_routes(env):
+    smart.ensure_targets(env.conn)
+    r = smart.assign(env.conn, "youtube", "b", "b2", 90)
+    assert r["member"] == "b"
+    assert env.clash_b.now == "b2"
+    routes = smart.routes(env.conn)
+    assert ("youtube.com", 12342, "youtube") in routes
+    assert smart.match_host(routes, "www.youtube.com") == 12342
+    assert smart.match_host(routes, "rr1---sn.googlevideo.com") == 12342
+    assert smart.match_host(routes, "example.com") is None
+
+
+def test_assign_bad_member_or_node(env):
+    with pytest.raises(smart.SmartError):
+        smart.assign(env.conn, "youtube", "zzz", "b2")
+    with pytest.raises(smart.SmartError):
+        smart.assign(env.conn, "youtube", "b", "no-such-node")
+
+
+def test_auto_assign_avoids_busy_and_champion(env):
+    smart.ensure_targets(env.conn)
+    smart.add_target(env.conn, "twitch2", "https://www.twitch.tv")
+    p1 = smart.auto_assign(env.conn, "youtube")
+    # b — лучший (90ms), не чемпион (чемпион a) → youtube на b
+    assert p1["member"] == "b" and p1["node"] == "b2"
+    p2 = smart.auto_assign(env.conn, "twitch2")
+    # b занят → берём свободного a (хоть он и чемпион)
+    assert p2["member"] == "a" and p2["node"] == "a2"
+
+
+def test_add_remove_target(env):
+    smart.add_target(env.conn, "mysite", "https://fonts.google.com", hosts="fonts.google.com,fonts.gstatic.com")
+    t = [x for x in smart.list_targets(env.conn) if x["name"] == "mysite"][0]
+    assert t["kind"] == "site" and "fonts.gstatic.com" in t["host_list"]
+    with pytest.raises(smart.SmartError):
+        smart.add_target(env.conn, "mysite", "https://x.com")
+    smart.remove_target(env.conn, "mysite")
+    with pytest.raises(smart.SmartError):
+        smart.remove_target(env.conn, "mysite")
+    # сервисы из pool.json не удаляются
+    smart.ensure_targets(env.conn)
+    with pytest.raises(smart.SmartError):
+        smart.remove_target(env.conn, "youtube")
+
+
+def test_hit_counter(env):
+    hits = smart.HitCounter()
+    hits.add("www.youtube.com")
+    hits.add("youtube.com")
+    hits.add("example.com")
+    hits.add("WWW.Example.COM.")
+    assert hits.flush(env.conn) == 2
+    sites = {s["host"]: s["hits"] for s in smart.frequent_sites(env.conn)}
+    assert sites == {"youtube.com": 2, "example.com": 2}
+    assert hits.flush(env.conn) == 0
+
+
+# ---------- smart-фронт ----------
+
+def _free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+class _FakeHttpUpstream:
+    """Отвечает на CONNECT '200' и шлёт 'UPSTREAM-OK'."""
+
+    def __init__(self):
+        self.srv = socket.socket()
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(16)
+        self.port = self.srv.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(c,), daemon=True).start()
+
+    def _handle(self, c):
+        try:
+            c.recv(65536)
+            c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            time.sleep(0.05)
+            c.sendall(b"UPSTREAM-OK")
+            time.sleep(0.3)
+        finally:
+            c.close()
+
+    def close(self):
+        self.srv.close()
+
+
+class _FakeSocksUpstream:
+    """SOCKS5 no-auth сервер: принимает CONNECT, потом эхом отвечает ECHO:..."""
+
+    def __init__(self):
+        self.srv = socket.socket()
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(16)
+        self.port = self.srv.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(c,), daemon=True).start()
+
+    @staticmethod
+    def _recv(c, n):
+        b = b""
+        while len(b) < n:
+            d = c.recv(n - len(b))
+            if not d:
+                raise OSError()
+            b += d
+        return b
+
+    def _handle(self, c):
+        try:
+            h = self._recv(c, 2)
+            self._recv(c, h[1])
+            c.sendall(b"\x05\x00")
+            req = self._recv(c, 4)
+            atyp = req[3]
+            if atyp == 3:
+                ln = self._recv(c, 1)[0]
+                self._recv(c, ln)
+            elif atyp == 1:
+                self._recv(c, 4)
+            elif atyp == 4:
+                self._recv(c, 16)
+            self._recv(c, 2)
+            c.sendall(b"\x05\x00\x00\x01" + b"\x00" * 6)
+            while True:
+                d = c.recv(4096)
+                if not d:
+                    break
+                c.sendall(b"ECHO:" + d)
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def close(self):
+        self.srv.close()
+
+
+def _recv_until(sock, needle, limit=65536):
+    buf = b""
+    while needle not in buf and len(buf) < limit:
+        d = sock.recv(4096)
+        if not d:
+            break
+        buf += d
+    return buf
+
+
+def test_smart_front_http_connect_routes_and_counts(env):
+    up = _FakeHttpUpstream()
+    hits = smart.HitCounter()
+    front = SmartFront(port=_free_port(), hits=hits,
+                       routes_fn=lambda: [("youtube.com", up.port, "youtube")])
+    front.start()
+    assert front.bound.wait(3)
+    try:
+        s = socket.create_connection(("127.0.0.1", front.port), timeout=5)
+        s.sendall(b"CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n\r\n")
+        data = _recv_until(s, b"UPSTREAM-OK")
+        assert b"200 Connection established" in data and b"UPSTREAM-OK" in data
+        s.close()
+        assert front.stats["smart"] == 1 and front.stats["champion"] == 0
+        hits.flush(env.conn)
+        sites = {x["host"]: x["hits"] for x in smart.frequent_sites(env.conn)}
+        assert sites.get("youtube.com") == 1
+    finally:
+        front.stop()
+        up.close()
+
+
+def test_smart_front_socks5(env):
+    up = _FakeSocksUpstream()
+    hits = smart.HitCounter()
+    front = SmartFront(port=_free_port(), hits=hits,
+                       routes_fn=lambda: [("youtube.com", up.port, "youtube")])
+    front.start()
+    assert front.bound.wait(3)
+    try:
+        s = socket.create_connection(("127.0.0.1", front.port), timeout=5)
+        s.sendall(b"\x05\x01\x00")
+        assert s.recv(2) == b"\x05\x00"
+        host = b"www.youtube.com"
+        s.sendall(b"\x05\x01\x00\x03" + bytes([len(host)]) + host + b"\x01\xbb")
+        resp = s.recv(10)
+        assert resp[0] == 5 and resp[1] == 0
+        s.sendall(b"ping")
+        assert s.recv(100) == b"ECHO:ping"
+        s.close()
+        assert front.stats["smart"] == 1
+        hits.flush(env.conn)
+        assert smart.frequent_sites(env.conn)[0]["host"] == "youtube.com"
+    finally:
+        front.stop()
+        up.close()
+
+
+def test_smart_front_falls_back_to_champion(env):
+    up = _FakeHttpUpstream()
+    (env.state / "champion.json").write_text(json.dumps(
+        {"port": up.port, "name": "a", "ms": 10, "ts": time.time()}))
+    front = SmartFront(port=_free_port(), hits=smart.HitCounter(), routes_fn=lambda: [])
+    front.start()
+    assert front.bound.wait(3)
+    try:
+        s = socket.create_connection(("127.0.0.1", front.port), timeout=5)
+        s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        data = _recv_until(s, b"UPSTREAM-OK")
+        assert b"UPSTREAM-OK" in data
+        s.close()
+        assert front.stats["champion"] == 1 and front.stats["smart"] == 0
+    finally:
+        front.stop()
+        up.close()
+
+
+def test_smart_runner_respects_disabled(env, monkeypatch):
+    smart.ensure_targets(env.conn)
+    from nekopool import control
+    monkeypatch.setattr(config, "DEFAULT_SETTINGS", dict(config.DEFAULT_SETTINGS, smart_enabled=False))
+    runner = smart.SmartRunner(env.conn, interval=1)
+    out = runner.run_once()
+    assert out["enabled"] is False and out["picked"] == []
