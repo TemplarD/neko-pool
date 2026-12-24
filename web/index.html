@@ -16,6 +16,7 @@
     <button data-tab="subs">Подписки</button>
     <button data-tab="scan">Скан нод</button>
     <button data-tab="llm">LLM</button>
+    <button data-tab="control">Пульт</button>
     <button data-tab="params">Параметры</button>
   </nav>
 </header>
@@ -87,9 +88,75 @@
   <section id="tab-params" class="tab">
     <pre id="params-pre" class="card">…</pre>
   </section>
+
+  <section id="tab-control" class="tab">
+    <div class="filters">
+      <button id="ctl-reload">Обновить</button>
+      <span id="ctl-head" class="hint"></span>
+    </div>
+    <div class="filters">
+      <button id="ctl-apply">Применить (перезапуск пула)</button>
+      <button id="ctl-start">Запустить пул</button>
+      <button id="ctl-stop">Остановить пул</button>
+    </div>
+    <h2>Подписки</h2>
+    <div class="filters">
+      <label>Активных: <input id="ctl-active" type="number" min="0" max="99" style="width:60px"> <span id="ctl-active-total"></span></label>
+    </div>
+    <div id="ctl-subs" class="card"></div>
+    <div class="filters">
+      <input id="ctl-sub-name" placeholder="имя (a-z0-9_-)" size="10">
+      <input id="ctl-sub-src" placeholder="путь к JSON-подписке или URL" size="42">
+      <button id="ctl-sub-add">Добавить подписку</button>
+    </div>
+
+    <h2>Порт выхода (front)</h2>
+    <div class="filters">
+      <label>Порт: <input id="ctl-front-port" type="number" min="1024" max="65535" style="width:90px"></label>
+      <button id="ctl-front-set">Сохранить порт</button>
+    </div>
+
+    <h2>Умный выбор</h2>
+    <div class="filters">
+      <label><input type="checkbox" id="ctl-smart-en"> включён</label>
+      <label>порт smart-фронта: <input id="ctl-smart-port" type="number" min="1024" max="65535" style="width:90px"></label>
+      <span id="ctl-smart-state" class="hint"></span>
+    </div>
+    <div class="tablewrap"><table id="ctl-targets"><thead><tr>
+      <th>Цель</th><th>Тип</th><th>URL</th><th>Лучшая</th><th>Назначено</th><th></th>
+    </tr></thead><tbody></tbody></table></div>
+    <div class="filters">
+      <input id="ctl-target-name" placeholder="новая цель: имя" size="12">
+      <input id="ctl-target-url" placeholder="https://example.com/" size="36">
+      <button id="ctl-target-add">Добавить цель</button>
+    </div>
+    <h3>Частые сайты <span class="hint">(трафик через умный порт)</span></h3>
+    <div id="ctl-sites" class="card"></div>
+
+    <h2>Настройки</h2>
+    <div class="filters">
+      <label>Путь к HiddifyCli / ядру: <input id="ctl-hiddify" size="42" placeholder="/opt/hiddify/HiddifyCli или sing-box.exe"></label>
+      <button id="ctl-hiddify-find">Найти</button>
+    </div>
+    <div class="filters">
+      <label>Интервал проверки, с: <input id="ctl-check-int" type="number" min="5" max="3600" style="width:70px"></label>
+      <label>Таймаут, с: <input id="ctl-check-to" type="number" min="2" max="120" style="width:60px"></label>
+      <label>Check URL: <input id="ctl-check-url" size="30"></label>
+      <label>Сервисы, с: <input id="ctl-svc-int" type="number" min="30" max="86400" style="width:80px"></label>
+    </div>
+    <div class="filters">
+      <label>Умный: интервал, с <input id="ctl-smart-int" type="number" min="10" max="86400" style="width:70px"></label>
+      <label>топ-K <input id="ctl-smart-topk" type="number" min="1" max="50" style="width:50px"></label>
+      <label>порог сайта <input id="ctl-threshold" type="number" min="1" max="100000" style="width:70px"></label>
+      <label>язык <select id="ctl-lang"><option>ru</option><option>en</option></select></label>
+      <label><input type="checkbox" id="ctl-notify"> уведомления</label>
+      <button id="ctl-save">Сохранить настройки</button>
+    </div>
+    <pre id="ctl-msg" class="card"></pre>
+  </section>
 </main>
 
-<footer>neko-pool v0.1 · read-only · <span id="foot-status"></span></footer>
+<footer>neko-pool v0.3 · пульт управления · <span id="foot-status"></span></footer>
 <script src="app.js"></script>
 </body>
 </html>

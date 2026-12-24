@@ -281,3 +281,149 @@ $$('#nav button').forEach(btn => {
     if (!loaders.__loaded[t] && loaders[t]) { loaders.__loaded[t] = true; loaders[t](); }
   });
 });
+
+/* ---------- пульт: управление пулом, подписки, умный выбор, настройки ---------- */
+const ctlMsg = t => { const el = $('#ctl-msg'); if (el) el.textContent = t; };
+async function ctlAct(fn, okMsg) {
+  try { await fn(); ctlMsg(okMsg); await loaders.control(); }
+  catch (e) { ctlMsg('ошибка: ' + e.message); }
+}
+const sanitizeName = h => String(h).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'site';
+
+let ctlBound = false;
+function ctlBind() {
+  $$('#ctl-subs input[data-sub]').forEach(cb => cb.addEventListener('change', () => ctlAct(
+    () => api(`/api/control/subscriptions/${encodeURIComponent(cb.dataset.sub)}/enabled`,
+              {method: 'POST', body: JSON.stringify({enabled: cb.checked})}),
+    `подписка ${cb.dataset.sub}: ${cb.checked ? 'включена' : 'выключена'} (примените изменения)`)));
+  $$('#ctl-subs button[data-subdel]').forEach(b => b.addEventListener('click', () => ctlAct(
+    () => api(`/api/control/subscriptions/${encodeURIComponent(b.dataset.subdel)}`, {method: 'DELETE'}),
+    `подписка ${b.dataset.subdel} удалена (примените изменения)`)));
+  $$('#ctl-targets button[data-tpick]').forEach(b => b.addEventListener('click', () => {
+    ctlMsg(`подбираю лучшую ноду для ${b.dataset.tpick}…`);
+    ctlAct(() => api('/api/smart/pick', {method: 'POST',
+             body: JSON.stringify({target: b.dataset.tpick, apply: true})}),
+           `цель ${b.dataset.tpick}: подбор выполнен`);
+  }));
+  $$('#ctl-targets button[data-tclear]').forEach(b => b.addEventListener('click', () => ctlAct(
+    () => api('/api/smart/assign/clear', {method: 'POST', body: JSON.stringify({target: b.dataset.tclear})}),
+    `цель ${b.dataset.tclear}: назначение сброшено`)));
+  $$('#ctl-targets button[data-tdel]').forEach(b => b.addEventListener('click', () => ctlAct(
+    () => api(`/api/smart/targets/${encodeURIComponent(b.dataset.tdel)}`, {method: 'DELETE'}),
+    `цель ${b.dataset.tdel} удалена`)));
+  $$('#ctl-sites button[data-siteadd]').forEach(b => b.addEventListener('click', () => {
+    const host = b.dataset.siteadd;
+    ctlAct(() => api('/api/smart/targets', {method: 'POST',
+            body: JSON.stringify({name: sanitizeName(host), url: `https://${host}/`, hosts: host})}),
+           `сайт ${host} добавлен как цель`);
+  }));
+}
+
+loaders.control = async () => {
+  if (!ctlBound) {
+    ctlBound = true;
+    const post = (path, body) => () => api(path, {method: 'POST', body: JSON.stringify(body || {})});
+    const put = (path, body) => () => api(path, {method: 'PUT', body: JSON.stringify(body || {})});
+    $('#ctl-reload').addEventListener('click', () => loaders.control());
+    $('#ctl-apply').addEventListener('click', () => ctlAct(post('/api/control/service', {action: 'restart'}), 'proxy-pool перезапущен — изменения применены'));
+    $('#ctl-start').addEventListener('click', () => ctlAct(post('/api/control/service', {action: 'start'}), 'proxy-pool запущен'));
+    $('#ctl-stop').addEventListener('click', () => ctlAct(post('/api/control/service', {action: 'stop'}), 'proxy-pool остановлен'));
+    $('#ctl-active').addEventListener('change', () => ctlAct(
+      post('/api/control/active-count', {n: parseInt($('#ctl-active').value || '0', 10)}),
+      `активных подписок: ${$('#ctl-active').value}`));
+    $('#ctl-sub-add').addEventListener('click', () => ctlAct(async () => {
+      await api('/api/control/subscriptions', {method: 'POST', body: JSON.stringify({
+        name: $('#ctl-sub-name').value.trim(), source: $('#ctl-sub-src').value.trim()})});
+      $('#ctl-sub-name').value = ''; $('#ctl-sub-src').value = '';
+    }, 'подписка добавлена (примените изменения)'));
+    $('#ctl-front-set').addEventListener('click', () => ctlAct(
+      post('/api/control/front-port', {port: parseInt($('#ctl-front-port').value, 10)}),
+      'порт выхода сохранён (примените изменения)'));
+    $('#ctl-smart-en').addEventListener('change', () => ctlAct(
+      post('/api/smart/enabled', {enabled: $('#ctl-smart-en').checked}),
+      `умный выбор: ${$('#ctl-smart-en').checked ? 'включён' : 'выключен'}`));
+    $('#ctl-smart-port').addEventListener('change', () => ctlAct(
+      put('/api/control/settings', {smart_port: parseInt($('#ctl-smart-port').value, 10)}),
+      'порт smart-фронта сохранён'));
+    $('#ctl-target-add').addEventListener('click', () => ctlAct(async () => {
+      await api('/api/smart/targets', {method: 'POST', body: JSON.stringify({
+        name: $('#ctl-target-name').value.trim().toLowerCase(), url: $('#ctl-target-url').value.trim()})});
+      $('#ctl-target-name').value = ''; $('#ctl-target-url').value = '';
+    }, 'цель добавлена'));
+    $('#ctl-hiddify-find').addEventListener('click', async () => {
+      try { const r = await api('/api/control/hiddify'); $('#ctl-hiddify').value = r.detected || ''; ctlMsg('найден: ' + (r.detected || '—')); }
+      catch (e) { ctlMsg('ошибка: ' + e.message); }
+    });
+    $('#ctl-save').addEventListener('click', () => ctlAct(async () => {
+      await api('/api/control/pool-option', {method: 'POST', body: JSON.stringify({key: 'check_interval_sec', value: parseInt($('#ctl-check-int').value, 10)})});
+      await api('/api/control/pool-option', {method: 'POST', body: JSON.stringify({key: 'check_timeout_sec', value: parseInt($('#ctl-check-to').value, 10)})});
+      await api('/api/control/pool-option', {method: 'POST', body: JSON.stringify({key: 'service_check_interval_sec', value: parseInt($('#ctl-svc-int').value, 10)})});
+      if ($('#ctl-check-url').value.trim()) {
+        await api('/api/control/pool-option', {method: 'POST', body: JSON.stringify({key: 'check_url', value: $('#ctl-check-url').value.trim()})});
+      }
+      await api('/api/control/settings', {method: 'PUT', body: JSON.stringify({
+        hiddify_bin: $('#ctl-hiddify').value.trim(),
+        smart_interval_sec: parseInt($('#ctl-smart-int').value, 10),
+        smart_top_k: parseInt($('#ctl-smart-topk').value, 10),
+        auto_site_threshold: parseInt($('#ctl-threshold').value, 10),
+        language: $('#ctl-lang').value,
+        notifications: $('#ctl-notify').checked,
+      })});
+    }, 'настройки сохранены'));
+  }
+  try {
+    const [st, sm] = await Promise.all([api('/api/control/state'), api('/api/smart')]);
+    const pool = st.pool || {}, settings = st.settings || {}, svc = st.service || {};
+    $('#ctl-head').textContent = `сервис: ${svc.state || '?'} · front :${pool.front_port} · подписок: ${(st.subscriptions || []).filter(s => s.enabled).length}/${(st.subscriptions || []).length}`;
+    const subs = st.subscriptions || [];
+    $('#ctl-subs').innerHTML = subs.map(s => `
+      <div style="display:flex;align-items:center;gap:8px;padding:2px 0">
+        <input type="checkbox" data-sub="${esc(s.name)}" ${s.enabled ? 'checked' : ''}>
+        <b>${esc(s.name)}</b>
+        <span class="hint">нод ${s.nodes} · mixed ${s.mixed_port} / clash ${s.clash_port}</span>
+        <span class="hint" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.source || '')}</span>
+        <button data-subdel="${esc(s.name)}">✕</button>
+      </div>`).join('') || '<span class="warn">подписок нет</span>';
+    $('#ctl-active').max = Math.max(1, subs.length);
+    if (document.activeElement !== $('#ctl-active')) $('#ctl-active').value = subs.filter(s => s.enabled).length;
+    $('#ctl-active-total').textContent = `из ${subs.length}`;
+    if (document.activeElement !== $('#ctl-front-port')) $('#ctl-front-port').value = pool.front_port || '';
+    if (document.activeElement !== $('#ctl-smart-en')) $('#ctl-smart-en').checked = !!settings.smart_enabled;
+    if (document.activeElement !== $('#ctl-smart-port')) $('#ctl-smart-port').value = settings.smart_port || 12336;
+    const ss = sm.service || {};
+    $('#ctl-smart-state').textContent = ss.enabled
+      ? `фронт ${ss.front_running ? 'работает' : 'не запущен'}${ss.front_bound ? ', порт слушается' : ''}${ss.front_error ? ' — ' + ss.front_error : ''}`
+      : 'выключен';
+    $('#ctl-targets tbody').innerHTML = (sm.targets || []).map(t => {
+      const b = (t.best || [])[0];
+      return `<tr>
+        <td><b>${esc(t.name)}</b></td><td>${esc(t.kind || '')}</td>
+        <td title="${esc(t.url || '')}">${esc((t.url || '').slice(0, 44))}</td>
+        <td>${b ? esc(b.member + ':' + b.node + ' (' + b.ms + 'ms)') : '—'}</td>
+        <td>${t.assign_member ? esc(t.assign_member + ':' + t.assign_node) : '—'}</td>
+        <td style="white-space:nowrap">
+          <button data-tpick="${esc(t.name)}">Подобрать</button>
+          ${t.assign_member ? `<button data-tclear="${esc(t.name)}">Сбросить</button>` : ''}
+          ${t.kind === 'site' ? `<button data-tdel="${esc(t.name)}">✕</button>` : ''}
+        </td></tr>`;
+    }).join('') || '<tr><td colspan="6" class="warn">целей нет</td></tr>';
+    $('#ctl-sites').innerHTML = (sm.sites || []).slice(0, 24).map(s =>
+      `<span style="display:inline-block;margin-right:12px">${esc(s.host)} <b>${s.hits}</b> <button data-siteadd="${esc(s.host)}">+ цель</button></span>`
+    ).join('') || '<span class="hint">пусто</span>';
+    for (const [id, v] of [['#ctl-hiddify', settings.hiddify_bin], ['#ctl-smart-int', settings.smart_interval_sec],
+                           ['#ctl-smart-topk', settings.smart_top_k], ['#ctl-threshold', settings.auto_site_threshold],
+                           ['#ctl-check-int', pool.check_interval_sec], ['#ctl-check-to', pool.check_timeout_sec],
+                           ['#ctl-check-url', pool.check_url], ['#ctl-svc-int', pool.service_check_interval_sec]]) {
+      const el = $(id); if (el && document.activeElement !== el) el.value = v ?? '';
+    }
+    if (document.activeElement !== $('#ctl-lang')) $('#ctl-lang').value = settings.language || 'ru';
+    if (document.activeElement !== $('#ctl-notify')) $('#ctl-notify').checked = !!settings.notifications;
+    ctlBind();
+  } catch (e) { ctlMsg('ошибка: ' + e.message); }
+};
+setInterval(() => {
+  if (currentTab !== 'control') return;
+  const ae = document.activeElement;
+  if (ae && $('#tab-control').contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT')) return;
+  loaders.control();
+}, 5000);
