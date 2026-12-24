@@ -1,2 +1,2 @@
-"""NekoPool — наблюдатель за VPN-пулом."""
-__version__ = "0.1.0"
+"""NekoPool — пульт и наблюдатель за VPN-пулом proxy-pool."""
+__version__ = "0.3.0"

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NekoPool tray
+Comment=Трей NekoPool — пульт VPN-пула
+Exec=neko-pool tray
+Icon=neko-pool
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

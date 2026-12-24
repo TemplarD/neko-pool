@@ -10,6 +10,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -830,10 +831,30 @@ class TrayApp:
         self._mi_status = None
         self._mi_smart = None
         self._mi_toggle = None
+        self._app_spawned = False
         self._init_tray()
         self.window.show_all()
         GLib.timeout_add(1500, self._tick)
         self._tick()
+        if self.last_error:
+            self._ensure_app()
+
+    def _ensure_app(self):
+        """API недоступен — один раз попробовать поднять `neko-pool app` в фоне."""
+        if self._app_spawned:
+            return
+        self._app_spawned = True
+        exe = shutil.which("neko-pool")
+        if not exe:
+            cand = Path.home() / "projects" / "neko-pool" / ".venv" / "bin" / "neko-pool"
+            exe = str(cand) if cand.exists() else ""
+        if not exe:
+            return
+        try:
+            subprocess.Popen([exe, "app"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError:
+            pass
 
     # ---- трей ----
     def _build_menu(self):
@@ -951,6 +972,8 @@ class TrayApp:
                         self._mi_smart.set_active(bool(st.get("smart_enabled")))
         except Exception:
             pass
+        if self.last_error and not self._app_spawned:
+            self._ensure_app()
         return True
 
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=NekoPool: пульт и наблюдатель VPN-пула proxy-pool
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/neko-pool app
+Restart=on-failure
+RestartSec=3
+Environment=NEKOPOOL_PORT=8790
+
+[Install]
+WantedBy=default.target

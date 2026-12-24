@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neko-pool"
-version = "0.1.0"
-description = "NekoPool: наблюдатель за VPN-пулом proxy-pool — метрики, история, аналитика нод"
+version = "0.3.0"
+description = "NekoPool: пульт и наблюдатель VPN-пула proxy-pool — метрики, история, умный выбор нод, трей, MCP"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["fastapi>=0.110", "uvicorn>=0.27"]

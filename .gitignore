@@ -9,3 +9,5 @@ build/
 *.db-wal
 *.db-shm
 *.log
+packaging/.build/
+windows/.build/

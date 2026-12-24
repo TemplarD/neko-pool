@@ -14,7 +14,24 @@ POOL_DATA_DIR = Path(os.environ.get("NEKOPOOL_POOL_DATA", str(HOME / ".local/sha
 #: Данные самого приложения (history.db)
 APP_DATA_DIR = Path(os.environ.get("NEKOPOOL_DATA", str(HOME / ".local/share/neko-pool")))
 
-WEB_DIR = Path(__file__).resolve().parents[2] / "web"
+def _find_web_dir() -> Path:
+    """Каталог web: env → рядом с пакетом → репо → системные пути."""
+    env = os.environ.get("NEKOPOOL_WEB_DIR")
+    here = Path(__file__).resolve()
+    cands: list[Path] = []
+    if env:
+        cands.append(Path(env))
+    cands.append(here.parent / "web")
+    if len(here.parents) >= 3:
+        cands.append(here.parents[2] / "web")
+    cands += [Path("/opt/neko-pool/web"), Path("/usr/share/neko-pool/web")]
+    for c in cands:
+        if (c / "index.html").is_file():
+            return c
+    return here.parents[2] / "web" if len(here.parents) >= 3 else here.parent / "web"
+
+
+WEB_DIR = _find_web_dir()
 
 PORT = int(os.environ.get("NEKOPOOL_PORT", "8790"))
 POLL_INTERVAL = float(os.environ.get("NEKOPOOL_POLL_INTERVAL", "2.0"))

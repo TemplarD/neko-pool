@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NekoPool
+Comment=Пульт и наблюдатель VPN-пула proxy-pool
+Exec=neko-pool tray
+Icon=neko-pool
+Terminal=false
+Categories=Network;Utility;
+StartupWMClass=neko-pool
