@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -47,7 +48,11 @@ def create_app() -> FastAPI:
 
     @app.get("/api/control/state")
     def control_state():
-        return control.snapshot()
+        snap = control.snapshot()
+        sup = getattr(app.state, "supervisor", None)
+        if sup is not None:
+            snap["supervisor"] = dict(getattr(sup, "state", {}), alive=sup.is_alive())
+        return snap
 
     @app.put("/api/control/settings")
     def control_settings(payload: dict = Body(...)):
@@ -79,7 +84,32 @@ def create_app() -> FastAPI:
 
     @app.post("/api/control/service")
     def control_service(payload: dict = Body(...)):
-        return _control(control.pool_service, payload.get("action", ""))
+        action = payload.get("action", "")
+        if getattr(app.state, "supervisor", None) is not None or os.name == "nt":
+            return _safe(_supervisor_action, action)
+        return _control(control.pool_service, action)
+
+    def _supervisor_action(action: str):
+        """Управление встроенным супервизором (Windows / NEKOPOOL_SUPERVISOR=1)."""
+        from .pool_supervisor import PoolSupervisor
+        sup = getattr(app.state, "supervisor", None)
+        if action == "status":
+            alive = bool(sup is not None and sup.is_alive())
+            return {"ok": True, "action": "status", "state": "active" if alive else "inactive",
+                    "supervisor": True}
+        if action == "stop":
+            if sup is not None:
+                sup.stop()
+            app.state.supervisor = None
+            return {"ok": True, "action": "stop", "state": "inactive", "supervisor": True}
+        if action in ("start", "restart"):
+            if sup is not None:
+                sup.stop()
+            sup = PoolSupervisor()
+            sup.start()
+            app.state.supervisor = sup
+            return {"ok": True, "action": action, "state": "active", "supervisor": True}
+        raise ControlError("action: start | stop | restart | status")
 
     @app.get("/api/control/hiddify")
     def control_hiddify():

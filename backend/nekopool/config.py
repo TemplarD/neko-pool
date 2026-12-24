@@ -7,12 +7,22 @@ from pathlib import Path
 
 HOME = Path.home()
 
+if os.name == "nt":
+    _LOCALAPP = Path(os.environ.get("LOCALAPPDATA") or (HOME / "AppData" / "Local"))
+    _DEF_APP_DATA = _LOCALAPP / "neko-pool"
+    _DEF_POOL_DATA = _LOCALAPP / "proxy-pool"
+    _DEF_POOL_STATE = _LOCALAPP / "proxy-pool" / "state"
+else:
+    _DEF_APP_DATA = HOME / ".local/share/neko-pool"
+    _DEF_POOL_DATA = HOME / ".local/share/proxy-pool"
+    _DEF_POOL_STATE = HOME / ".local/state/proxy-pool"
+
 #: Состояние proxy-pool (manager.log, member-*.log, services.json, champion.json, services-scan.json)
-POOL_STATE_DIR = Path(os.environ.get("NEKOPOOL_POOL_STATE", str(HOME / ".local/state/proxy-pool")))
+POOL_STATE_DIR = Path(os.environ.get("NEKOPOOL_POOL_STATE", str(_DEF_POOL_STATE)))
 #: Данные proxy-pool (sources.json, members/*.json, pool.json)
-POOL_DATA_DIR = Path(os.environ.get("NEKOPOOL_POOL_DATA", str(HOME / ".local/share/proxy-pool")))
+POOL_DATA_DIR = Path(os.environ.get("NEKOPOOL_POOL_DATA", str(_DEF_POOL_DATA)))
 #: Данные самого приложения (history.db)
-APP_DATA_DIR = Path(os.environ.get("NEKOPOOL_DATA", str(HOME / ".local/share/neko-pool")))
+APP_DATA_DIR = Path(os.environ.get("NEKOPOOL_DATA", str(_DEF_APP_DATA)))
 
 def _find_web_dir() -> Path:
     """Каталог web: env → рядом с пакетом → репо → системные пути."""

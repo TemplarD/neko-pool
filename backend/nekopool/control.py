@@ -145,12 +145,15 @@ def _hiddify_candidates() -> list[str]:
             if base:
                 cands.append(str(Path(base) / "Hiddify" / "HiddifyCli.exe"))
                 cands.append(str(Path(base) / "Hiddify" / "hiddify-cli.exe"))
-        for name in ("HiddifyCli.exe", "hiddify.exe"):
+                cands.append(str(Path(base) / "Programs" / "Hiddify" / "HiddifyCli.exe"))
+                cands.append(str(Path(base) / "Programs" / "NekoPool" / "core" / "sing-box.exe"))
+                cands.append(str(Path(base) / "NekoPool" / "core" / "sing-box.exe"))
+        for name in ("HiddifyCli.exe", "hiddify.exe", "sing-box.exe", "mihomo.exe"):
             w = shutil.which(name)
             if w:
                 cands.append(w)
     else:
-        for name in ("HiddifyCli", "hiddify-cli"):
+        for name in ("HiddifyCli", "hiddify-cli", "sing-box", "mihomo"):
             w = shutil.which(name)
             if w:
                 cands.append(w)
@@ -161,13 +164,15 @@ def _hiddify_candidates() -> list[str]:
 
 
 def detect_hiddify() -> str:
-    """Первый найденный HiddifyCli (или пустая строка)."""
+    """Первый найденный HiddifyCli (или sing-box/mihomo как ядро) — либо пустая строка."""
     for c in _hiddify_candidates():
         try:
             p = Path(c)
-            if p.is_file() and (os.name == "nt" or os.access(p, os.X_OK)):
-                if "cli" in p.name.lower() or os.name == "nt":
-                    return str(p)
+            if not p.is_file() or (os.name != "nt" and not os.access(p, os.X_OK)):
+                continue
+            nm = p.name.lower()
+            if "cli" in nm or "sing-box" in nm or "mihomo" in nm or os.name == "nt":
+                return str(p)
         except OSError:
             continue
     return ""

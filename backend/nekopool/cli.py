@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -138,12 +139,20 @@ def cmd_app() -> int:
     smart_service = SmartService(conn)
     smart_service.start()
     app.state.smart_service = smart_service
+    supervisor = None
+    if os.name == "nt" or os.environ.get("NEKOPOOL_SUPERVISOR") == "1":
+        from .pool_supervisor import PoolSupervisor
+        supervisor = PoolSupervisor()
+        supervisor.start()
+        app.state.supervisor = supervisor
     try:
         uvicorn.run(app, host="127.0.0.1", port=config.PORT, log_level="warning")
     finally:
         collector.stop()
         prober.stop()
         smart_service.stop()
+        if supervisor is not None:
+            supervisor.stop()
     return 0
 
 
@@ -260,11 +269,13 @@ def cmd_smart(args) -> int:
 
 
 def cmd_tray() -> int:
+    if os.name == "nt":
+        from .tray_win import run_tray_win
+        return run_tray_win()
     try:
         import gi  # noqa: F401
     except ImportError:
         # в venv нет PyGObject — запускаем системным python3, где есть GTK
-        import os
         import subprocess
         env = dict(os.environ)
         backend = str(Path(__file__).resolve().parents[1])
