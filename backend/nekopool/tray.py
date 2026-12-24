@@ -1,0 +1,969 @@
+"""Трей и окно настроек NekoPool (GTK3 + AyatanaAppIndicator/Gtk.StatusIcon).
+
+Запуск: neko-pool tray (venv-обёртка перезапустит системным python3, где есть gi).
+Окно: вкладки «Обзор» (анимация пула), «Подписки», «Умный выбор», «Настройки».
+Данные — через локальный API neko-pool (client.Client).
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import GLib, Gtk  # noqa: E402
+
+from . import config  # noqa: E402
+from .client import ApiError, Client  # noqa: E402
+
+APP_ID = "neko-pool"
+APP_NAME = "NekoPool"
+
+
+def _icon_path() -> str:
+    here = Path(__file__).resolve()
+    for c in (here.parents[2] / "assets" / "neko-pool.svg",
+              Path("/usr/share/neko-pool/neko-pool.svg"),
+              Path.home() / ".local/share/neko-pool/neko-pool.svg"):
+        if c.is_file():
+            return str(c)
+    return ""
+
+
+def _sanitize_target_name(host: str) -> str:
+    out = "".join(c if (c.isalnum() or c in "_-") else "-" for c in host.lower()).strip("-")
+    return (out or "site")[:24]
+
+
+# ============================ Анимация пула ============================
+
+class PoolCanvas(Gtk.DrawingArea):
+    """Живая картинка: приложения → вход :front → members (чемпион пульсирует) → интернет."""
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.set_size_request(640, 230)
+        self.connect("draw", self.on_draw)
+
+    @staticmethod
+    def _round_rect(cr, x, y, w, h, r):
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+
+    def on_draw(self, _w, cr):
+        alloc = self.get_allocation()
+        W, H = max(alloc.width, 400), max(alloc.height, 180)
+        t = time.time()
+        # панель
+        self._round_rect(cr, 0.5, 0.5, W - 1, H - 1, 16)
+        cr.set_source_rgba(0.095, 0.09, 0.16, 1.0)
+        cr.fill_preserve()
+        cr.set_source_rgba(0.32, 0.27, 0.5, 0.55)
+        cr.set_line_width(1)
+        cr.stroke()
+
+        st = self.app.state or {}
+        status = self.app.status or {}
+        smart = self.app.smart or {}
+        subs = st.get("subscriptions") or []
+        champ = status.get("champion") or {}
+        champ_name = champ.get("name")
+        front = (st.get("pool") or {}).get("front_port") or "—"
+        members_state = {m.get("member"): m for m in (status.get("members") or [])}
+
+        # ---- верхняя строка ----
+        cr.set_source_rgba(0.80, 0.78, 0.95, 0.95)
+        cr.select_font_face("DejaVu Sans", 0, 1)
+        cr.set_font_size(13)
+        head = f"Приложения → 127.0.0.1:{front}"
+        cr.move_to(18, 26)
+        cr.show_text(head)
+        cr.set_font_size(11.5)
+        cr.set_source_rgba(0.62, 0.59, 0.82, 0.95)
+        if champ_name:
+            ms = champ.get("ms")
+            cr.move_to(18, 45)
+            cr.show_text(f"чемпион: {champ_name}" + (f" · EMA {ms} ms" if ms is not None else ""))
+        else:
+            cr.move_to(18, 45)
+            cr.show_text("чемпион: нет данных")
+
+        # ---- контейнер входа ----
+        bx, by, bw, bh = 18, 60, 150, 34
+        self._round_rect(cr, bx, by, bw, bh, 10)
+        cr.set_source_rgba(0.42, 0.30, 0.74, 0.9)
+        cr.fill()
+        cr.set_source_rgba(0.95, 0.94, 1.0, 1.0)
+        cr.set_font_size(12)
+        cr.move_to(bx + 12, by + 22)
+        cr.show_text("вход :" + str(front))
+
+        # ---- member'ы ----
+        n = max(1, len(subs))
+        x0, x1 = 230, W - 96
+        yc = 150
+        pts = []
+        for i, s in enumerate(subs):
+            x = x0 + (x1 - x0) * (i / max(1, n - 1) if n > 1 else 0.5)
+            pts.append((x, yc, s))
+
+        # линии от входа к members
+        for x, y, s in pts:
+            cr.set_source_rgba(0.45, 0.40, 0.75, 0.18)
+            cr.set_line_width(1.4)
+            cr.move_to(bx + bw - 8, by + bh)
+            cr.curve_to(bx + bw + 20, y - 30, x - 30, y - 40, x, y - 16)
+            cr.stroke()
+
+        for x, y, s in pts:
+            name = s.get("name")
+            enabled = bool(s.get("enabled"))
+            ms = members_state.get(name) or {}
+            alive = bool(ms.get("ok")) if ms else None
+            is_champ = name == champ_name
+            # цвет
+            if not enabled:
+                col = (0.45, 0.45, 0.5, 0.55)
+            elif alive is False:
+                col = (0.85, 0.30, 0.35, 1)
+            else:
+                col = (0.36, 0.78, 0.58, 1)
+            # пульс чемпиона
+            if is_champ and enabled:
+                p = 0.5 + 0.5 * math.sin(t * 3.0)
+                cr.set_source_rgba(0.93, 0.78, 0.35, 0.25 + 0.35 * p)
+                cr.arc(x, y, 24 + 5 * p, 0, 2 * math.pi)
+                cr.fill()
+            cr.set_source_rgba(0.10, 0.09, 0.17, 1)
+            cr.arc(x, y, 17, 0, 2 * math.pi)
+            cr.fill()
+            cr.set_source_rgba(*col)
+            cr.set_line_width(3 if is_champ else 2)
+            cr.arc(x, y, 15, 0, 2 * math.pi)
+            cr.stroke()
+            cr.set_font_size(10.5)
+            cr.set_source_rgba(0.90, 0.88, 1.0, 0.95 if enabled else 0.5)
+            tw = len(name or "") * 6
+            cr.move_to(x - tw / 2, y + 33)
+            cr.show_text(str(name))
+            if is_champ:
+                cr.set_font_size(9.5)
+                cr.set_source_rgba(0.93, 0.78, 0.35, 0.95)
+                cr.move_to(x - 22, y - 24)
+                cr.show_text("★ чемпион")
+
+        # ---- бегущие точки: вход → чемпион ----
+        for x, y, s in pts:
+            if s.get("name") != champ_name:
+                continue
+            for k in range(5):
+                ph = (t * 0.55 + k * 0.2) % 1.0
+                px = bx + bw + (x - bx - bw) * ph
+                py = (by + bh) + (y - 16 - by - bh) * ph + math.sin(ph * math.pi) * 14
+                cr.set_source_rgba(0.75, 0.62, 1.0, 0.85 * (1 - abs(ph - 0.5)))
+                cr.arc(px, py, 2.4, 0, 2 * math.pi)
+                cr.fill()
+
+        # ---- цели умного выбора (бейджи у member'ов) ----
+        targets = [tt for tt in (smart.get("targets") or []) if tt.get("assign_member")]
+        by_member: dict[str, list] = {}
+        for tt in targets:
+            by_member.setdefault(tt["assign_member"], []).append(tt["name"])
+        cr.set_font_size(9.5)
+        for x, y, s in pts:
+            names = by_member.get(s.get("name")) or []
+            for i, tn in enumerate(names[:3]):
+                tw = len(tn) * 5.6 + 12
+                tx, ty = x - tw / 2, y + 42 + i * 16
+                self._round_rect(cr, tx, ty, tw, 13, 5)
+                cr.set_source_rgba(0.25, 0.55, 0.45, 0.75)
+                cr.fill()
+                cr.set_source_rgba(0.92, 0.97, 0.95, 1)
+                cr.move_to(tx + 6, ty + 10)
+                cr.show_text(tn)
+
+        # ---- интернет справа: линия от чемпиона + бегущие точки ----
+        champ_pt = None
+        for x, y, s in pts:
+            if s.get("name") == champ_name:
+                champ_pt = (x, y)
+                break
+        ix, iy = W - 84, 88
+        if champ_pt is not None:
+            cx0, cy0 = champ_pt
+            cr.set_source_rgba(0.45, 0.40, 0.75, 0.25)
+            cr.set_line_width(1.6)
+            cr.move_to(cx0, cy0)
+            cr.curve_to(cx0 + 40, cy0 - 40, ix - 40, iy + 20, ix, iy)
+            cr.stroke()
+            for k in range(4):
+                ph = (t * 0.7 + k * 0.25) % 1.0
+                px = cx0 + (ix - cx0) * ph
+                py = cy0 + (iy - cy0) * ph - math.sin(ph * math.pi) * 14
+                cr.set_source_rgba(0.55, 0.80, 1.0, 0.85 * (1 - abs(ph - 0.5)))
+                cr.arc(px, py, 2.2, 0, 2 * math.pi)
+                cr.fill()
+            cr.arc(ix, iy, 6.5, 0, 2 * math.pi)
+            cr.set_source_rgba(0.55, 0.80, 1.0, 0.9)
+            cr.fill()
+        cr.set_source_rgba(0.62, 0.59, 0.82, 0.9)
+        cr.set_font_size(11.5)
+        cr.move_to(W - 104, 70)
+        cr.show_text("Интернет")
+
+
+# ============================ Окно настроек ============================
+
+class SettingsWindow(Gtk.Window):
+    def __init__(self, app):
+        super().__init__(title="NekoPool — пульт VPN-пула")
+        self.app = app
+        self.set_default_size(760, 640)
+        self.connect("delete-event", self._on_delete)
+        self._loading = False
+        self._sig_subs = None
+        self._sig_targets = None
+        self._sig_sites = None
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        outer.set_border_width(10)
+        self.add(outer)
+
+        head = Gtk.Box(spacing=8)
+        self.lbl_head = Gtk.Label(label="подключение к neko-pool…")
+        self.lbl_head.set_xalign(0)
+        self.lbl_head.set_use_markup(True)
+        head.pack_start(self.lbl_head, True, True, 0)
+        btn_ref = Gtk.Button(label="Обновить")
+        btn_ref.connect("clicked", lambda *_: self.app.refresh_now())
+        head.pack_end(btn_ref, False, False, 0)
+        outer.pack_start(head, False, False, 0)
+
+        self.nb = Gtk.Notebook()
+        outer.pack_start(self.nb, True, True, 0)
+
+        self._build_tab_overview()
+        self._build_tab_subs()
+        self._build_tab_smart()
+        self._build_tab_settings()
+
+        self.lbl_msg = Gtk.Label(label="")
+        self.lbl_msg.set_xalign(0)
+        self.lbl_msg.set_line_wrap(True)
+        outer.pack_start(self.lbl_msg, False, False, 0)
+
+    # ---------------- вкладка Обзор ----------------
+    def _build_tab_overview(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+        self.canvas = PoolCanvas(self.app)
+        box.pack_start(self.canvas, False, False, 0)
+
+        self.lbl_svc = Gtk.Label(label="")
+        self.lbl_svc.set_xalign(0)
+        self.lbl_svc.set_line_wrap(True)
+        box.pack_start(self.lbl_svc, False, False, 0)
+
+        bar = Gtk.Box(spacing=8)
+        self.btn_apply = Gtk.Button(label="Применить изменения (перезапуск пула)")
+        self.btn_apply.connect("clicked", self._on_apply)
+        bar.pack_start(self.btn_apply, False, False, 0)
+        self.btn_start = Gtk.Button(label="Запустить пул")
+        self.btn_start.connect("clicked", self._on_start)
+        bar.pack_start(self.btn_start, False, False, 0)
+        self.btn_stop = Gtk.Button(label="Остановить пул")
+        self.btn_stop.connect("clicked", self._on_stop)
+        bar.pack_start(self.btn_stop, False, False, 0)
+        box.pack_start(bar, False, False, 0)
+
+        self.lbl_hint = Gtk.Label(label="Изменения подписок/порта/настроек сохраняются в конфиг пула "
+                                        "и вступают в силу после «Применить» (перезапуск proxy-pool).")
+        self.lbl_hint.set_xalign(0)
+        self.lbl_hint.set_line_wrap(True)
+        self.lbl_hint.set_opacity(0.65)
+        box.pack_start(self.lbl_hint, False, False, 0)
+        self.nb.append_page(box, Gtk.Label(label="Обзор"))
+
+    # ---------------- вкладка Подписки ----------------
+    def _build_tab_subs(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+
+        act = Gtk.Box(spacing=8)
+        act.pack_start(Gtk.Label(label="Активных подписок:"), False, False, 0)
+        self.spin_active = Gtk.SpinButton()
+        self.spin_active.set_range(0, 99)
+        self.spin_active.set_increments(1, 1)
+        self.spin_active.connect("value-changed", self._on_active_changed)
+        act.pack_start(self.spin_active, False, False, 0)
+        self.lbl_active_total = Gtk.Label(label="")
+        act.pack_start(self.lbl_active_total, False, False, 0)
+        box.pack_start(act, False, False, 0)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sw.set_min_content_height(200)
+        self.subs_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sw.add(self.subs_box)
+        box.pack_start(sw, True, True, 0)
+
+        add = Gtk.Frame(label="Добавить подписку")
+        grid = Gtk.Grid(column_spacing=6, row_spacing=6)
+        grid.set_border_width(8)
+        grid.attach(Gtk.Label(label="Имя (a-z0-9_-):"), 0, 0, 1, 1)
+        self.ent_name = Gtk.Entry()
+        self.ent_name.set_placeholder_text("например: sub5")
+        self.ent_name.set_width_chars(14)
+        grid.attach(self.ent_name, 1, 0, 1, 1)
+        grid.attach(Gtk.Label(label="Путь к JSON-подписке или URL:"), 0, 1, 1, 1)
+        self.ent_source = Gtk.Entry()
+        self.ent_source.set_placeholder_text("https://… или /path/to/config.json")
+        self.ent_source.set_hexpand(True)
+        grid.attach(self.ent_source, 1, 1, 1, 1)
+        btn_add = Gtk.Button(label="Добавить")
+        btn_add.connect("clicked", self._on_add_sub)
+        grid.attach(btn_add, 2, 1, 1, 1)
+        add.add(grid)
+        box.pack_start(add, False, False, 0)
+
+        self.nb.append_page(box, Gtk.Label(label="Подписки"))
+
+    # ---------------- вкладка Умный выбор ----------------
+    def _build_tab_smart(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+
+        top = Gtk.Box(spacing=10)
+        self.sw_smart = Gtk.Switch()
+        self.sw_smart.connect("state-set", self._on_smart_toggle)
+        top.pack_start(self.sw_smart, False, False, 0)
+        top.pack_start(Gtk.Label(label="Умный выбор: лучшая подписка и нода под сервис/сайт"), False, False, 0)
+        top.pack_start(Gtk.Label(label="  порт:"), False, False, 0)
+        self.spin_smart_port = Gtk.SpinButton()
+        self.spin_smart_port.set_range(1024, 65535)
+        self.spin_smart_port.set_increments(1, 1)
+        self.spin_smart_port.connect("value-changed", self._on_smart_port_changed)
+        top.pack_start(self.spin_smart_port, False, False, 0)
+        box.pack_start(top, False, False, 0)
+
+        self.lbl_smart_state = Gtk.Label(label="")
+        self.lbl_smart_state.set_xalign(0)
+        box.pack_start(self.lbl_smart_state, False, False, 0)
+
+        box.pack_start(Gtk.Label(label="Цели (сервисы из pool.json + свои сайты):"), False, False, 0)
+        sw = Gtk.ScrolledWindow()
+        sw.set_min_content_height(150)
+        self.targets_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sw.add(self.targets_box)
+        box.pack_start(sw, True, True, 0)
+
+        add = Gtk.Box(spacing=6)
+        self.ent_t_name = Gtk.Entry()
+        self.ent_t_name.set_placeholder_text("имя цели")
+        self.ent_t_name.set_width_chars(12)
+        add.pack_start(self.ent_t_name, False, False, 0)
+        self.ent_t_url = Gtk.Entry()
+        self.ent_t_url.set_placeholder_text("URL сайта (https://example.com)")
+        add.pack_start(self.ent_t_url, True, True, 0)
+        b_add_t = Gtk.Button(label="Добавить цель")
+        b_add_t.connect("clicked", self._on_add_target)
+        add.pack_start(b_add_t, False, False, 0)
+        box.pack_start(add, False, False, 0)
+
+        box.pack_start(Gtk.Label(label="Частые сайты (из трафика через умный порт):"), False, False, 0)
+        sw2 = Gtk.ScrolledWindow()
+        sw2.set_min_content_height(100)
+        self.sites_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        sw2.add(self.sites_box)
+        box.pack_start(sw2, True, True, 0)
+
+        self.nb.append_page(box, Gtk.Label(label="Умный выбор"))
+
+    # ---------------- вкладка Настройки ----------------
+    def _build_tab_settings(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+
+        frame_h = Gtk.Frame(label="Hiddify")
+        g = Gtk.Grid(column_spacing=6, row_spacing=6, border_width=8)
+        g.attach(Gtk.Label(label="Путь к HiddifyCli / Hiddify:"), 0, 0, 1, 1)
+        self.ent_hiddify = Gtk.Entry()
+        self.ent_hiddify.set_placeholder_text("автопоиск: /opt/hiddify/HiddifyCli")
+        self.ent_hiddify.set_hexpand(True)
+        g.attach(self.ent_hiddify, 1, 0, 1, 1)
+        b_find = Gtk.Button(label="Найти")
+        b_find.connect("clicked", self._on_hiddify_find)
+        g.attach(b_find, 2, 0, 1, 1)
+        self.lbl_hiddify = Gtk.Label(label="")
+        self.lbl_hiddify.set_xalign(0)
+        g.attach(self.lbl_hiddify, 0, 1, 3, 1)
+        frame_h.add(g)
+        box.pack_start(frame_h, False, False, 0)
+
+        frame_p = Gtk.Frame(label="Параметры пула (pool.json)")
+        gp = Gtk.Grid(column_spacing=6, row_spacing=6, border_width=8)
+        gp.attach(Gtk.Label(label="Интервал проверки, с:"), 0, 0, 1, 1)
+        self.spin_check_int = Gtk.SpinButton()
+        self.spin_check_int.set_range(5, 3600)
+        gp.attach(self.spin_check_int, 1, 0, 1, 1)
+        gp.attach(Gtk.Label(label="Таймаут проверки, с:"), 2, 0, 1, 1)
+        self.spin_check_to = Gtk.SpinButton()
+        self.spin_check_to.set_range(2, 120)
+        gp.attach(self.spin_check_to, 3, 0, 1, 1)
+        gp.attach(Gtk.Label(label="Check URL:"), 0, 1, 1, 1)
+        self.ent_check_url = Gtk.Entry()
+        self.ent_check_url.set_hexpand(True)
+        gp.attach(self.ent_check_url, 1, 1, 3, 1)
+        gp.attach(Gtk.Label(label="Проверка сервисов, с:"), 0, 2, 1, 1)
+        self.spin_svc_int = Gtk.SpinButton()
+        self.spin_svc_int.set_range(30, 86400)
+        gp.attach(self.spin_svc_int, 1, 2, 1, 1)
+        b_save_pool = Gtk.Button(label="Сохранить параметры пула")
+        b_save_pool.connect("clicked", self._on_save_pool)
+        gp.attach(b_save_pool, 2, 2, 2, 1)
+        frame_p.add(gp)
+        box.pack_start(frame_p, False, False, 0)
+
+        frame_a = Gtk.Frame(label="Настройки приложения")
+        ga = Gtk.Grid(column_spacing=6, row_spacing=6, border_width=8)
+        ga.attach(Gtk.Label(label="Умный: интервал, с:"), 0, 0, 1, 1)
+        self.spin_smart_int = Gtk.SpinButton()
+        self.spin_smart_int.set_range(10, 86400)
+        ga.attach(self.spin_smart_int, 1, 0, 1, 1)
+        ga.attach(Gtk.Label(label="Топ-K кандидатов:"), 2, 0, 1, 1)
+        self.spin_smart_topk = Gtk.SpinButton()
+        self.spin_smart_topk.set_range(1, 50)
+        ga.attach(self.spin_smart_topk, 3, 0, 1, 1)
+        ga.attach(Gtk.Label(label="Порог «частого» сайта:"), 0, 1, 1, 1)
+        self.spin_threshold = Gtk.SpinButton()
+        self.spin_threshold.set_range(1, 100000)
+        ga.attach(self.spin_threshold, 1, 1, 1, 1)
+        ga.attach(Gtk.Label(label="Язык:"), 2, 1, 1, 1)
+        self.combo_lang = Gtk.ComboBoxText()
+        self.combo_lang.append_text("ru")
+        self.combo_lang.append_text("en")
+        ga.attach(self.combo_lang, 3, 1, 1, 1)
+        self.chk_notify = Gtk.CheckButton(label="Уведомления о событиях")
+        ga.attach(self.chk_notify, 0, 2, 2, 1)
+        self.chk_autostart = Gtk.CheckButton(label="Автозапуск трея при входе")
+        ga.attach(self.chk_autostart, 2, 2, 2, 1)
+        b_save_app = Gtk.Button(label="Сохранить настройки")
+        b_save_app.connect("clicked", self._on_save_app)
+        ga.attach(b_save_app, 2, 3, 2, 1)
+        frame_a.add(ga)
+        box.pack_start(frame_a, False, False, 0)
+
+        self.nb.append_page(box, Gtk.Label(label="Настройки"))
+
+    # ---------------- обновление вида ----------------
+    def update_view(self):
+        app = self.app
+        if app.last_error:
+            self.lbl_head.set_markup(f"<span foreground='#ff7b7b'>нет связи: {GLib.markup_escape_text(app.last_error)}</span>")
+        else:
+            st = app.state or {}
+            status = app.status or {}
+            svc = (st.get("service") or {}).get("state") or "?"
+            champ = (status.get("champion") or {})
+            port = (st.get("pool") or {}).get("front_port")
+            champ_txt = f"{champ.get('name')} · {champ.get('ms')} ms" if champ else "—"
+            self.lbl_head.set_markup(
+                f"<b>proxy-pool:</b> {svc}   <b>порт:</b> {port}   <b>чемпион:</b> {champ_txt}")
+            self.lbl_svc.set_text(
+                f"сервис: {svc} · front-порт: {port} · подписок: "
+                f"{sum(1 for s in (st.get('subscriptions') or []) if s.get('enabled'))}/"
+                f"{len(st.get('subscriptions') or [])}")
+
+        self._update_subs()
+        self._update_smart()
+        self._update_settings_fields()
+        self.canvas.queue_draw()
+
+    def _update_subs(self):
+        st = self.app.state or {}
+        subs = st.get("subscriptions") or []
+        sig = json.dumps([[s.get("name"), s.get("enabled"), s.get("nodes"), s.get("source")] for s in subs])
+        if sig != self._sig_subs:
+            self._sig_subs = sig
+            for ch in self.subs_box.get_children():
+                self.subs_box.remove(ch)
+            self._loading = True
+            try:
+                for s in subs:
+                    row = Gtk.Box(spacing=6)
+                    chk = Gtk.CheckButton()
+                    chk.set_active(bool(s.get("enabled")))
+                    chk.connect("toggled", self._on_sub_toggled, s.get("name"))
+                    row.pack_start(chk, False, False, 0)
+                    lbl = Gtk.Label()
+                    lbl.set_markup(f"<b>{GLib.markup_escape_text(str(s.get('name')))}</b>  "
+                                   f"нод: {s.get('nodes')}  ·  mixed {s.get('mixed_port')} / clash {s.get('clash_port')}\n"
+                                   f"<small>{GLib.markup_escape_text(str(s.get('source') or '—'))}</small>")
+                    lbl.set_xalign(0)
+                    row.pack_start(lbl, True, True, 0)
+                    bdel = Gtk.Button(label="Удалить")
+                    bdel.connect("clicked", self._on_del_sub, s.get("name"))
+                    row.pack_start(bdel, False, False, 0)
+                    self.subs_box.pack_start(row, False, False, 0)
+                self.subs_box.show_all()
+            finally:
+                self._loading = False
+        enabled = sum(1 for s in subs if s.get("enabled"))
+        self._loading = True
+        try:
+            self.spin_active.set_range(0, max(1, len(subs)))
+            self.spin_active.set_value(enabled)
+        finally:
+            self._loading = False
+        self.lbl_active_total.set_text(f"из {len(subs)}")
+
+    def _update_smart(self):
+        smart = self.app.smart or {}
+        svc = smart.get("service") or {}
+        st = self.app.state or {}
+        settings = st.get("settings") or {}
+        self._loading = True
+        try:
+            self.sw_smart.set_active(bool(settings.get("smart_enabled")))
+            if not self.spin_smart_port.has_focus():
+                self.spin_smart_port.set_value(int(settings.get("smart_port") or 12336))
+        finally:
+            self._loading = False
+        if svc.get("enabled"):
+            state = "работает" if svc.get("front_running") else "запускается"
+            bind = "порт слушается" if svc.get("front_bound") else (svc.get("front_error") or "порт не слушается")
+            self.lbl_smart_state.set_text(
+                f"smart-фронт: {state} · 127.0.0.1:{svc.get('port')} · {bind} · "
+                f"соединений: {(svc.get('stats') or {}).get('connections', 0)} "
+                f"(smart {(svc.get('stats') or {}).get('smart', 0)}, чемпион {(svc.get('stats') or {}).get('champion', 0)})")
+        else:
+            self.lbl_smart_state.set_text("smart-выбор выключен")
+
+        targets = smart.get("targets") or []
+        sig = json.dumps([[t.get("name"), t.get("enabled"), t.get("assign_member"), t.get("assign_node"),
+                           [(b.get("member"), b.get("node"), b.get("ms")) for b in (t.get("best") or [])]]
+                          for t in targets] + [t.get("url") for t in targets])
+        if sig != self._sig_targets:
+            self._sig_targets = sig
+            for ch in self.targets_box.get_children():
+                self.targets_box.remove(ch)
+            for t in targets:
+                row = Gtk.Box(spacing=6)
+                b = (t.get("best") or [])
+                best_txt = f"{b[0]['member']}:{b[0]['node']} ({b[0]['ms']}ms)" if b else "—"
+                asg = t.get("assign_member")
+                as_txt = f" → назначено {asg}:{t.get('assign_node')}" if asg else ""
+                lbl = Gtk.Label()
+                lbl.set_markup(f"<b>{GLib.markup_escape_text(str(t.get('name')))}</b> "
+                               f"<small>({GLib.markup_escape_text(str(t.get('kind') or ''))})</small>  "
+                               f"лучшая: {GLib.markup_escape_text(best_txt)}{GLib.markup_escape_text(as_txt)}")
+                lbl.set_xalign(0)
+                row.pack_start(lbl, True, True, 0)
+                bp = Gtk.Button(label="Подобрать")
+                bp.connect("clicked", self._on_pick, t.get("name"))
+                row.pack_start(bp, False, False, 0)
+                if asg:
+                    bc = Gtk.Button(label="Сбросить")
+                    bc.connect("clicked", self._on_clear_assign, t.get("name"))
+                    row.pack_start(bc, False, False, 0)
+                if t.get("kind") == "site":
+                    bd = Gtk.Button(label="✕")
+                    bd.connect("clicked", self._on_del_target, t.get("name"))
+                    row.pack_start(bd, False, False, 0)
+                self.targets_box.pack_start(row, False, False, 0)
+            self.targets_box.show_all()
+
+        sites = smart.get("sites") or []
+        sigs = json.dumps([[s.get("host"), s.get("hits")] for s in sites])
+        if sigs != self._sig_sites:
+            self._sig_sites = sigs
+            for ch in self.sites_box.get_children():
+                self.sites_box.remove(ch)
+            for s in sites[:20]:
+                row = Gtk.Box(spacing=6)
+                lbl = Gtk.Label()
+                lbl.set_markup(f"{GLib.markup_escape_text(str(s.get('host')))} — "
+                               f"<b>{s.get('hits')}</b> обр.")
+                lbl.set_xalign(0)
+                row.pack_start(lbl, True, True, 0)
+                ba = Gtk.Button(label="+ цель")
+                ba.connect("clicked", self._on_site_to_target, s.get("host"))
+                row.pack_start(ba, False, False, 0)
+                self.sites_box.pack_start(row, False, False, 0)
+            if not sites:
+                self.sites_box.pack_start(Gtk.Label(label="пока пусто — трафик через умный порт ещё не шёл"), False, False, 0)
+            self.sites_box.show_all()
+
+    def _update_settings_fields(self):
+        st = self.app.state or {}
+        settings = st.get("settings") or {}
+        pool = st.get("pool") or {}
+        hid = st.get("hiddify") or {}
+        for w in (self.ent_hiddify, self.spin_check_int, self.spin_check_to, self.ent_check_url,
+                  self.spin_svc_int, self.spin_smart_int, self.spin_smart_topk, self.spin_threshold,
+                  self.combo_lang, self.chk_notify, self.chk_autostart):
+            if w.has_focus():
+                continue
+        if not self.ent_hiddify.has_focus():
+            self.ent_hiddify.set_text(str(settings.get("hiddify_bin") or ""))
+        self.lbl_hiddify.set_text(
+            f"найден: {hid.get('detected') or '—'} · будет использован: {hid.get('run') or '—'}")
+        if not self.spin_check_int.has_focus():
+            self.spin_check_int.set_value(int(pool.get("check_interval_sec") or 30))
+        if not self.spin_check_to.has_focus():
+            self.spin_check_to.set_value(int(pool.get("check_timeout_sec") or 8))
+        if not self.ent_check_url.has_focus():
+            self.ent_check_url.set_text(str(pool.get("check_url") or ""))
+        if not self.spin_svc_int.has_focus():
+            self.spin_svc_int.set_value(int(pool.get("service_check_interval_sec") or 300))
+        if not self.spin_smart_int.has_focus():
+            self.spin_smart_int.set_value(int(settings.get("smart_interval_sec") or 300))
+        if not self.spin_smart_topk.has_focus():
+            self.spin_smart_topk.set_value(int(settings.get("smart_top_k") or 5))
+        if not self.spin_threshold.has_focus():
+            self.spin_threshold.set_value(int(settings.get("auto_site_threshold") or 20))
+        if not self.chk_notify.has_focus():
+            self.chk_notify.set_active(bool(settings.get("notifications")))
+        if not self.chk_autostart.has_focus():
+            self.chk_autostart.set_active(bool(settings.get("autostart")))
+        lang = settings.get("language") or "ru"
+        if self.combo_lang.get_active_text() != lang:
+            self.combo_lang.set_active(0 if lang == "ru" else 1)
+
+    # ---------------- действия ----------------
+    def _note(self, text, error=False):
+        self.lbl_msg.set_markup(
+            f"<span foreground='{'#ff7b7b' if error else '#7bd88f'}'>{GLib.markup_escape_text(text)}</span>")
+
+    def _bg(self, fn, ok_msg: str):
+        def worker():
+            try:
+                fn()
+                GLib.idle_add(lambda: (self._note(ok_msg), self.app.refresh_now(), False)[2])
+            except Exception as e:  # noqa
+                GLib.idle_add(lambda: (self._note(f"ошибка: {e}", True), False)[1])
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_apply(self, *_):
+        self._bg(lambda: self.app.client.post("/api/control/service", {"action": "restart"}),
+                 "proxy-pool перезапущен — изменения применены")
+
+    def _on_start(self, *_):
+        self._bg(lambda: self.app.client.post("/api/control/service", {"action": "start"}),
+                 "proxy-pool запущен")
+
+    def _on_stop(self, *_):
+        self._bg(lambda: self.app.client.post("/api/control/service", {"action": "stop"}),
+                 "proxy-pool остановлен")
+
+    def _on_active_changed(self, spin):
+        if self._loading:
+            return
+        n = int(spin.get_value())
+        self._bg(lambda: self.app.client.post("/api/control/active-count", {"n": n}),
+                 f"активных подписок: {n}")
+
+    def _on_sub_toggled(self, chk, name):
+        if self._loading:
+            return
+        en = chk.get_active()
+        self._bg(lambda: self.app.client.post(f"/api/control/subscriptions/{name}/enabled", {"enabled": en}),
+                 f"{name}: {'включена' if en else 'выключена'}")
+
+    def _on_del_sub(self, _b, name):
+        self._bg(lambda: self.app.client.delete(f"/api/control/subscriptions/{name}"),
+                 f"подписка {name} удалена")
+
+    def _on_add_sub(self, *_):
+        name = self.ent_name.get_text().strip()
+        source = self.ent_source.get_text().strip()
+        if not name or not source:
+            self._note("нужны имя и путь/URL подписки", True)
+            return
+
+        def do():
+            self.app.client.post("/api/control/subscriptions", {"name": name, "source": source})
+            self.ent_name.set_text("")
+            self.ent_source.set_text("")
+        self._bg(do, f"подписка {name} добавлена (примените изменения)")
+
+    def _on_smart_toggle(self, sw, state):
+        if self._loading:
+            return False
+        en = bool(state)
+        self._bg(lambda: self.app.client.post("/api/smart/enabled", {"enabled": en}),
+                 f"умный выбор: {'включён' if en else 'выключен'}")
+        return False
+
+    def _on_smart_port_changed(self, spin):
+        if self._loading:
+            return
+        port = int(spin.get_value())
+        self._bg(lambda: self.app.client.put("/api/control/settings", {"smart_port": port}),
+                 f"порт smart-фронта: {port}")
+
+    def _on_pick(self, _b, target):
+        self._note(f"подбираю лучшую ноду для {target}…")
+
+        def do():
+            r = self.app.client.post("/api/smart/pick", {"target": target, "apply": True})
+            b = r.get("best")
+            return r
+        self._bg(lambda: self.app.client.post("/api/smart/pick", {"target": target, "apply": True}),
+                 f"{target}: подбор выполнен (лучшая нода назначена)")
+
+    def _on_clear_assign(self, _b, target):
+        self._bg(lambda: self.app.client.post("/api/smart/assign/clear", {"target": target}),
+                 f"{target}: назначение сброшено")
+
+    def _on_del_target(self, _b, name):
+        self._bg(lambda: self.app.client.delete(f"/api/smart/targets/{name}"),
+                 f"цель {name} удалена")
+
+    def _on_add_target(self, *_):
+        name = self.ent_t_name.get_text().strip().lower()
+        url = self.ent_t_url.get_text().strip()
+        if not name or not url:
+            self._note("нужны имя и URL цели", True)
+            return
+
+        def do():
+            self.app.client.post("/api/smart/targets", {"name": name, "url": url})
+            self.ent_t_name.set_text("")
+            self.ent_t_url.set_text("")
+        self._bg(do, f"цель {name} добавлена")
+
+    def _on_site_to_target(self, _b, host):
+        name = _sanitize_target_name(host)
+
+        def do():
+            self.app.client.post("/api/smart/targets",
+                                 {"name": name, "url": f"https://{host}/", "hosts": host})
+        self._bg(do, f"сайт {host} добавлен как цель {name}")
+
+    def _on_hiddify_find(self, *_):
+        def do():
+            r = self.app.client.get("/api/control/hiddify")
+            self.ent_hiddify.set_text(r.get("detected") or "")
+        self._bg(do, "автопоиск Hiddify выполнен")
+
+    def _on_save_pool(self, *_):
+        calls = [
+            ("check_interval_sec", int(self.spin_check_int.get_value())),
+            ("check_timeout_sec", int(self.spin_check_to.get_value())),
+            ("service_check_interval_sec", int(self.spin_svc_int.get_value())),
+        ]
+        url = self.ent_check_url.get_text().strip()
+
+        def do():
+            for k, v in calls:
+                self.app.client.post("/api/control/pool-option", {"key": k, "value": v})
+            if url:
+                self.app.client.post("/api/control/pool-option", {"key": "check_url", "value": url})
+        self._bg(do, "параметры пула сохранены (примените изменения)")
+
+    def _on_save_app(self, *_):
+        payload = {
+            "hiddify_bin": self.ent_hiddify.get_text().strip(),
+            "smart_interval_sec": int(self.spin_smart_int.get_value()),
+            "smart_top_k": int(self.spin_smart_topk.get_value()),
+            "auto_site_threshold": int(self.spin_threshold.get_value()),
+            "language": self.combo_lang.get_active_text() or "ru",
+            "notifications": bool(self.chk_notify.get_active()),
+            "autostart": bool(self.chk_autostart.get_active()),
+        }
+        self._apply_autostart(payload["autostart"])
+
+        def do():
+            self.app.client.put("/api/control/settings", payload)
+        self._bg(do, "настройки сохранены")
+
+    def _apply_autostart(self, on: bool):
+        """Создать/удалить ~/.config/autostart/neko-pool-tray.desktop."""
+        autostart = Path.home() / ".config" / "autostart" / "neko-pool-tray.desktop"
+        if not on:
+            try:
+                autostart.unlink()
+            except OSError:
+                pass
+            return
+        exe = shutil.which("neko-pool")
+        if not exe:
+            cand = Path.home() / "projects" / "neko-pool" / ".venv" / "bin" / "neko-pool"
+            exe = str(cand) if cand.exists() else "neko-pool"
+        autostart.parent.mkdir(parents=True, exist_ok=True)
+        autostart.write_text(
+            "[Desktop Entry]\nType=Application\nName=NekoPool tray\n"
+            f"Exec={exe} tray\nIcon=neko-pool\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            encoding="utf-8")
+
+    def _on_delete(self, *_a):
+        self.hide()
+        return True
+
+
+# ============================ Трей ============================
+
+class TrayApp:
+    def __init__(self):
+        self.client = Client(f"http://127.0.0.1:{config.PORT}", timeout=2.5)
+        self.state = None
+        self.status = None
+        self.smart = None
+        self.last_error = None
+        self.window = SettingsWindow(self)
+        self._indicator = None
+        self._status_icon = None
+        self._menu = None
+        self._mi_status = None
+        self._mi_smart = None
+        self._mi_toggle = None
+        self._init_tray()
+        self.window.show_all()
+        GLib.timeout_add(1500, self._tick)
+        self._tick()
+
+    # ---- трей ----
+    def _build_menu(self):
+        menu = Gtk.Menu()
+        self._mi_status = Gtk.MenuItem(label="NekoPool")
+        self._mi_status.set_sensitive(False)
+        menu.append(self._mi_status)
+        menu.append(Gtk.SeparatorMenuItem())
+        it = Gtk.MenuItem(label="Показать окно")
+        it.connect("activate", lambda *_: self.show_window())
+        menu.append(it)
+        self._mi_toggle = Gtk.MenuItem(label="Остановить пул")
+        self._mi_toggle.connect("activate", lambda *_: self._toggle_pool())
+        menu.append(self._mi_toggle)
+        self._mi_smart = Gtk.CheckMenuItem(label="Умный выбор")
+        self._mi_smart.connect("activate", self._on_menu_smart)
+        menu.append(self._mi_smart)
+        menu.append(Gtk.SeparatorMenuItem())
+        q = Gtk.MenuItem(label="Выход")
+        q.connect("activate", lambda *_: self.quit())
+        menu.append(q)
+        menu.show_all()
+        return menu
+
+    def _init_tray(self):
+        icon = _icon_path()
+        try:
+            gi.require_version("AyatanaAppIndicator3", "0.1")
+            from gi.repository import AyatanaAppIndicator3 as AppInd
+            ind = AppInd.Indicator.new(APP_ID, "neko-pool",
+                                       AppInd.IndicatorCategory.APPLICATION_STATUS)
+            if icon:
+                ind.set_icon_theme_path(os.path.dirname(icon))
+            ind.set_status(AppInd.IndicatorStatus.ACTIVE)
+            ind.set_title(APP_NAME)
+            self._menu = self._build_menu()
+            ind.set_menu(self._menu)
+            self._indicator = ind
+            return
+        except Exception:
+            pass
+        try:
+            if icon:
+                st = Gtk.StatusIcon.new_from_file(icon)
+            else:
+                st = Gtk.StatusIcon.new_from_icon_name("network-workgroup")
+            st.set_tooltip_text(APP_NAME)
+            st.connect("activate", lambda *_: self.show_window())
+            self._menu = self._build_menu()
+            st.connect("popup-menu", lambda *_a: self._menu.popup_at_pointer(None))
+            st.set_visible(True)
+            self._status_icon = st
+        except Exception:
+            self._status_icon = None
+
+    def show_window(self):
+        self.window.show_all()
+        self.window.present()
+
+    def _toggle_pool(self):
+        if self.last_error:
+            return
+        svc = ((self.state or {}).get("service") or {}).get("state")
+        action = "stop" if svc == "active" else "start"
+        threading.Thread(target=lambda: self._safe_post("/api/control/service", {"action": action}),
+                         daemon=True).start()
+
+    def _on_menu_smart(self, item):
+        en = bool(item.get_active())
+        threading.Thread(target=lambda: self._safe_post("/api/smart/enabled", {"enabled": en}),
+                         daemon=True).start()
+
+    def _safe_post(self, path, payload):
+        try:
+            self.client.post(path, payload)
+        except ApiError:
+            pass
+        GLib.idle_add(lambda: (self.refresh_now(), False)[1])
+
+    def quit(self, *_):
+        try:
+            if hasattr(Gtk, "main_quit"):
+                Gtk.main_quit()
+        except Exception:
+            pass
+        os._exit(0)
+
+    # ---- опрос API ----
+    def refresh_now(self):
+        self._tick()
+        return False
+
+    def _tick(self):
+        try:
+            self.state = self.client.get("/api/control/state")
+            self.status = self.client.get("/api/status")
+            self.smart = self.client.get("/api/smart")
+            self.last_error = None
+        except ApiError as e:
+            self.last_error = str(e)
+        try:
+            self.window.update_view()
+            if self._mi_status is not None:
+                if self.last_error:
+                    self._mi_status.set_label("NekoPool: нет связи")
+                else:
+                    champ = (self.status or {}).get("champion") or {}
+                    svc = ((self.state or {}).get("service") or {}).get("state") or "?"
+                    self._mi_status.set_label(
+                        f"NekoPool: {svc}" + (f" · {champ.get('name')}" if champ else ""))
+                    if self._mi_toggle is not None:
+                        self._mi_toggle.set_label("Остановить пул" if svc == "active" else "Запустить пул")
+                    if self._mi_smart is not None:
+                        st = (self.state or {}).get("settings") or {}
+                        self._mi_smart.set_active(bool(st.get("smart_enabled")))
+        except Exception:
+            pass
+        return True
+
+
+def run_tray() -> int:
+    """Точка входа трея."""
+    try:
+        res = Gtk.init_check(sys.argv)
+        ok = res[0] if isinstance(res, tuple) else bool(res)
+    except Exception:
+        ok = True
+    if not ok:
+        print("GTK: нет дисплея — трей не запустить", file=sys.stderr)
+        return 1
+    app = TrayApp()
+    Gtk.main()
+    return 0

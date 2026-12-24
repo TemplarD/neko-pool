@@ -260,6 +260,18 @@ def cmd_smart(args) -> int:
 
 
 def cmd_tray() -> int:
+    try:
+        import gi  # noqa: F401
+    except ImportError:
+        # в venv нет PyGObject — запускаем системным python3, где есть GTK
+        import os
+        import subprocess
+        env = dict(os.environ)
+        backend = str(Path(__file__).resolve().parents[1])
+        env["PYTHONPATH"] = backend + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+        code = "from nekopool.cli import main; import sys; sys.exit(main(['tray']))"
+        return subprocess.call([py, "-c", code], env=env)
     from .tray import run_tray
     return run_tray()
 

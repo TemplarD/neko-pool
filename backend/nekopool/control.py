@@ -413,6 +413,15 @@ def set_front_port(port: int) -> dict:
 
 
 def set_pool_option(key: str, value) -> dict:
+    if key == "check_url":
+        v = str(value or "").strip()
+        if not v.startswith(("http://", "https://")):
+            raise ControlError("check_url: нужен http(s):// URL")
+        pool = load_pool()
+        old = pool.get(key)
+        pool[key] = v
+        save_pool(pool)
+        return {"key": key, "value": v, "old": old}
     if key not in POOL_OPTION_RANGES:
         raise ControlError(f"неизвестный параметр пула: {key}")
     lo, hi = POOL_OPTION_RANGES[key]
