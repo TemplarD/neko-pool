@@ -1,14 +1,16 @@
-"""FastAPI: read-only API поверх истории SQLite."""
+"""FastAPI: API поверх истории SQLite + управление пулом."""
 from __future__ import annotations
 
 import json
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, Query
+from fastapi import Body, FastAPI, Query
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, db
+from . import config, control, db
+from .control import ControlError
 
 
 def _read_json(path: Path):
@@ -28,6 +30,61 @@ def _rows(sql: str, params=()) -> list[dict]:
 
 def create_app() -> FastAPI:
     app = FastAPI(title="NekoPool", docs_url="/api/docs", openapi_url="/api/openapi.json")
+
+    @app.middleware("http")
+    async def _write_guard(request, call_next):
+        """Запись в API — только с заголовком X-NekoPool-Client: 1 (CSRF-защита локального API)."""
+        if request.method not in ("GET", "HEAD", "OPTIONS") and request.url.path.startswith("/api/"):
+            if request.headers.get("x-nekopool-client") != "1":
+                return JSONResponse({"detail": "нужен заголовок X-NekoPool-Client: 1"}, status_code=403)
+        return await call_next(request)
+
+    def _control(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ControlError as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+
+    @app.get("/api/control/state")
+    def control_state():
+        return control.snapshot()
+
+    @app.put("/api/control/settings")
+    def control_settings(payload: dict = Body(...)):
+        return _control(control.save_settings, payload)
+
+    @app.post("/api/control/subscriptions")
+    def control_add_subscription(payload: dict = Body(...)):
+        return _control(control.add_subscription, payload.get("name", ""), payload.get("source", ""))
+
+    @app.delete("/api/control/subscriptions/{name}")
+    def control_del_subscription(name: str):
+        return _control(control.remove_subscription, name)
+
+    @app.post("/api/control/subscriptions/{name}/enabled")
+    def control_sub_enabled(name: str, payload: dict = Body(...)):
+        return _control(control.set_member_enabled, name, bool(payload.get("enabled", True)))
+
+    @app.post("/api/control/active-count")
+    def control_active_count(payload: dict = Body(...)):
+        return _control(control.set_active_count, payload.get("n", 0))
+
+    @app.post("/api/control/front-port")
+    def control_front_port(payload: dict = Body(...)):
+        return _control(control.set_front_port, payload.get("port", 0))
+
+    @app.post("/api/control/pool-option")
+    def control_pool_option(payload: dict = Body(...)):
+        return _control(control.set_pool_option, payload.get("key", ""), payload.get("value"))
+
+    @app.post("/api/control/service")
+    def control_service(payload: dict = Body(...)):
+        return _control(control.pool_service, payload.get("action", ""))
+
+    @app.get("/api/control/hiddify")
+    def control_hiddify():
+        return {"detected": control.detect_hiddify(), "run": control.hiddify_path_for_run(),
+                "configured": control.settings().get("hiddify_bin") or ""}
 
     @app.get("/api/status")
     def status():

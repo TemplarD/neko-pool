@@ -1,0 +1,476 @@
+"""Управление пулом proxy-pool: настройки, подписки, порты, сервис.
+
+Пишет в ~/.local/share/proxy-pool/{pool.json,sources.json,members/*.json}
+и ~/.local/share/neko-pool/settings.json. Сам сервис НЕ перезапускает —
+для применения изменений есть явный restart (кнопка «Применить» / CLI / MCP).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from . import config
+
+#: Имя подписки: строчные буквы, цифры, _ и -
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+
+#: Типы outbounds, которые не являются нодами
+NON_NODE_TYPES = {
+    "selector", "urltest", "direct", "block", "bypass",
+    "balancer", "dns", "shell", "load_balance",
+}
+
+
+class ControlError(Exception):
+    """Ошибка валидации или состояния пула."""
+
+
+# ---------- атомарная работа с json ----------
+
+def _read_json(path: Path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json_atomic(path: Path, data) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# ---------- pool.json / sources.json ----------
+
+def load_pool() -> dict:
+    pool = _read_json(config.POOL_DATA_DIR / "pool.json", None)
+    if not isinstance(pool, dict):
+        pool = {"front_port": 12335, "members": [], "services": []}
+    pool.setdefault("members", [])
+    pool.setdefault("services", [])
+    pool.setdefault("front_port", 12335)
+    return pool
+
+
+def save_pool(pool: dict) -> None:
+    _write_json_atomic(config.POOL_DATA_DIR / "pool.json", pool)
+
+
+def load_sources() -> dict:
+    src = _read_json(config.POOL_DATA_DIR / "sources.json", {})
+    return src if isinstance(src, dict) else {}
+
+
+def save_sources(sources: dict) -> None:
+    _write_json_atomic(config.POOL_DATA_DIR / "sources.json", sources)
+
+
+# ---------- settings.json ----------
+
+def settings() -> dict:
+    """Текущие настройки: дефолты + settings.json."""
+    cur = dict(config.DEFAULT_SETTINGS)
+    data = _read_json(config.settings_file(), {})
+    if isinstance(data, dict):
+        for k in cur:
+            if k in data:
+                cur[k] = data[k]
+    return cur
+
+
+def _coerce(key: str, value):
+    default = config.DEFAULT_SETTINGS[key]
+    if isinstance(default, bool):
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on", "да", "вкл")
+        return bool(value)
+    if isinstance(default, int):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise ControlError(f"'{key}' должно быть числом")
+    if isinstance(default, str):
+        return str(value)
+    return value
+
+
+def save_settings(updates: dict) -> dict:
+    """Обновить известные настройки и вернуть итоговый словарь."""
+    cur = settings()
+    for k, v in (updates or {}).items():
+        if k not in config.DEFAULT_SETTINGS:
+            raise ControlError(f"неизвестная настройка: {k}")
+        cur[k] = _coerce(k, v)
+    if not (1024 <= int(cur["smart_port"]) <= 65535):
+        raise ControlError("smart_port должен быть 1024..65535")
+    if not (10 <= int(cur["smart_interval_sec"]) <= 86400):
+        raise ControlError("smart_interval_sec должен быть 10..86400")
+    if not (1 <= int(cur["smart_top_k"]) <= 50):
+        raise ControlError("smart_top_k должен быть 1..50")
+    if cur["language"] not in ("ru", "en"):
+        raise ControlError("language: ru | en")
+    _write_json_atomic(config.settings_file(), cur)
+    return cur
+
+
+# ---------- Hiddify ----------
+
+def _hiddify_candidates() -> list[str]:
+    cands = []
+    s = settings()
+    if s.get("hiddify_bin"):
+        cands.append(str(s["hiddify_bin"]))
+    env = os.environ.get("NEKOPOOL_HIDDIFY")
+    if env:
+        cands.append(env)
+    if os.name == "nt":
+        for base in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", ""),
+                     os.environ.get("LOCALAPPDATA", ""), os.environ.get("ProgramData", "")):
+            if base:
+                cands.append(str(Path(base) / "Hiddify" / "HiddifyCli.exe"))
+                cands.append(str(Path(base) / "Hiddify" / "hiddify-cli.exe"))
+        for name in ("HiddifyCli.exe", "hiddify.exe"):
+            w = shutil.which(name)
+            if w:
+                cands.append(w)
+    else:
+        for name in ("HiddifyCli", "hiddify-cli"):
+            w = shutil.which(name)
+            if w:
+                cands.append(w)
+        cands += ["/opt/hiddify/HiddifyCli", "/usr/lib/hiddify/HiddifyCli"]
+    if shutil.which("hiddify"):
+        cands.append(shutil.which("hiddify"))
+    return cands
+
+
+def detect_hiddify() -> str:
+    """Первый найденный HiddifyCli (или пустая строка)."""
+    for c in _hiddify_candidates():
+        try:
+            p = Path(c)
+            if p.is_file() and (os.name == "nt" or os.access(p, os.X_OK)):
+                if "cli" in p.name.lower() or os.name == "nt":
+                    return str(p)
+        except OSError:
+            continue
+    return ""
+
+
+def hiddify_path_for_run() -> str:
+    """Бинарник для запуска: настройка → автодетект → дефолт платформы."""
+    s = settings()
+    if s.get("hiddify_bin") and Path(str(s["hiddify_bin"])).is_file():
+        return str(s["hiddify_bin"])
+    found = detect_hiddify()
+    if found:
+        return found
+    return "HiddifyCli.exe" if os.name == "nt" else "/opt/hiddify/HiddifyCli"
+
+
+# ---------- member config builder ----------
+
+def count_nodes(cfg: dict) -> int:
+    n = 0
+    for o in (cfg or {}).get("outbounds") or []:
+        if not isinstance(o, dict):
+            continue
+        if o.get("type") in NON_NODE_TYPES or not o.get("tag") or o.get("server") is None:
+            continue
+        n += 1
+    return n
+
+
+def build_member_config(source_path: str | Path, name: str, mixed_port: int,
+                        clash_port: int, out_path: str | Path | None = None) -> int:
+    """Собрать sing-box конфиг member'а из подписки-источника. Возвращает число нод."""
+    src = _read_json(Path(source_path).expanduser(), None)
+    if not isinstance(src, dict):
+        raise ControlError(f"{name}: источник не читается как JSON: {source_path}")
+    nodes, seen = [], set()
+    for o in src.get("outbounds") or []:
+        if not isinstance(o, dict):
+            continue
+        t, tag = o.get("type"), o.get("tag")
+        if not tag or t in NON_NODE_TYPES or tag in seen or o.get("server") is None:
+            continue
+        seen.add(tag)
+        nodes.append(o)
+    if not nodes:
+        raise ControlError(f"{name}: в источнике нет нод")
+    lan_cidrs = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+                 "169.254.0.0/16", "224.0.0.0/4", "0.0.0.0", "fc00::/7", "fe80::/10",
+                 "::1", "ff00::/8", "::"]
+    cfg = {
+        "log": {"level": "warn", "timestamp": True},
+        "dns": {"servers": [{"type": "local", "tag": "dns-local", "prefer_go": True}],
+                "final": "dns-local", "strategy": "prefer_ipv4"},
+        "inbounds": [{"type": "mixed", "tag": "mixed-in",
+                      "listen": "127.0.0.1", "listen_port": int(mixed_port)}],
+        "outbounds": [{"type": "selector", "tag": "proxy",
+                       "outbounds": [n["tag"] for n in nodes]}] + nodes,
+        "route": {"rules": [{"action": "sniff"},
+                            {"ip_cidr": lan_cidrs, "outbound": "direct"}],
+                  "final": "proxy"},
+        "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{int(clash_port)}"}},
+    }
+    out = Path(out_path) if out_path else (config.POOL_DATA_DIR / "members" / f"{name}.json")
+    _write_json_atomic(out, cfg)
+    return len(nodes)
+
+
+# ---------- подписки ----------
+
+def _fetch_url_subscription(name: str, url: str, timeout: float = 120.0) -> Path:
+    """URL-подписка: HiddifyCli build (умеет и ссылку) → локальный sing-box JSON."""
+    binp = hiddify_path_for_run()
+    if not Path(binp).is_file() and not shutil.which(binp):
+        raise ControlError("HiddifyCli не найден — укажите путь в настройке hiddify_bin")
+    subs_dir = config.POOL_DATA_DIR / "subs"
+    subs_dir.mkdir(parents=True, exist_ok=True)
+    target = subs_dir / f"{name}.json"
+    with tempfile.TemporaryDirectory(prefix="nekopool_sub_") as td:
+        out = Path(td) / "built.json"
+        try:
+            r = subprocess.run([binp, "-D", td, "build", "-c", url, "-o", str(out)],
+                               capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise ControlError(f"не удалось получить подписку {name}: {e}")
+        if r.returncode != 0 or not out.is_file():
+            msg = (r.stderr or r.stdout or "").strip().replace("\n", " ")[:300]
+            raise ControlError(f"не удалось получить подписку {name}: {msg or 'пустой ответ'}")
+        shutil.copyfile(out, target)
+    return target
+
+
+def _next_ports(pool: dict) -> tuple[int, int]:
+    members = pool.get("members") or []
+    mixed = max([int(m.get("mixed_port") or 0) for m in members] + [12340]) + 1
+    clash = max([int(m.get("clash_port") or 0) for m in members] + [16760]) + 1
+    used = {int(m.get("mixed_port") or 0) for m in members} | {int(m.get("clash_port") or 0) for m in members}
+    while mixed in used or mixed > 65000:
+        mixed += 1
+    while clash in used or clash > 65000:
+        clash += 1
+    return mixed, clash
+
+
+def list_subscriptions() -> list[dict]:
+    """Слитый взгляд: members пула + sources.json + размер конфига."""
+    pool = load_pool()
+    sources = load_sources()
+    out = []
+    for m in pool.get("members") or []:
+        name = m.get("name")
+        if not name:
+            continue
+        cfg_path = Path(m.get("config") or (config.POOL_DATA_DIR / "members" / f"{name}.json"))
+        cfg = _read_json(cfg_path, {}) or {}
+        out.append({
+            "name": name,
+            "enabled": bool(m.get("enabled", True)),
+            "source": sources.get(name, ""),
+            "mixed_port": m.get("mixed_port"),
+            "clash_port": m.get("clash_port"),
+            "nodes": count_nodes(cfg) if cfg else 0,
+            "config_exists": cfg_path.is_file(),
+        })
+    return out
+
+
+def add_subscription(name: str, source: str, enabled: bool = True) -> dict:
+    """Добавить подписку: файл (JSON sing-box) или URL."""
+    name = (name or "").strip().lower()
+    if not NAME_RE.match(name):
+        raise ControlError("имя подписки: строчные латинские буквы/цифры/_- (до 24 символов)")
+    pool = load_pool()
+    sources = load_sources()
+    if any(m.get("name") == name for m in pool.get("members") or []) or name in sources:
+        raise ControlError(f"подписка '{name}' уже существует")
+
+    source = (source or "").strip()
+    if not source:
+        raise ControlError("нужен путь к файлу или URL подписки")
+    if source.startswith(("http://", "https://")):
+        path = _fetch_url_subscription(name, source)
+    else:
+        p = Path(source).expanduser()
+        if not p.is_file():
+            raise ControlError(f"файл подписки не найден: {source}")
+        path = p.resolve()
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise ControlError(f"источник не JSON: {e}")
+    if count_nodes(cfg) == 0:
+        raise ControlError("в источнике нет нод (outbounds с type/server/tag)")
+
+    mixed, clash = _next_ports(pool)
+    cfg_path = config.POOL_DATA_DIR / "members" / f"{name}.json"
+    n = build_member_config(path, name, mixed, clash, cfg_path)
+    sources[name] = str(path)
+    pool["members"].append({
+        "name": name,
+        "config": str(cfg_path),
+        "mixed_port": mixed,
+        "clash_port": clash,
+        "datadir": str(config.POOL_DATA_DIR / "data" / name),
+        "enabled": bool(enabled),
+    })
+    save_sources(sources)
+    save_pool(pool)
+    return {"name": name, "source": str(path), "nodes": n,
+            "mixed_port": mixed, "clash_port": clash}
+
+
+def remove_subscription(name: str) -> dict:
+    pool = load_pool()
+    members = pool.get("members") or []
+    if not any(m.get("name") == name for m in members):
+        raise ControlError(f"подписка '{name}' не найдена")
+    if len(members) <= 1:
+        raise ControlError("нельзя удалить последнюю подписку")
+    pool["members"] = [m for m in members if m.get("name") != name]
+    sources = load_sources()
+    sources.pop(name, None)
+    save_sources(sources)
+    save_pool(pool)
+    try:
+        (config.POOL_DATA_DIR / "members" / f"{name}.json").unlink()
+    except OSError:
+        pass
+    return {"name": name, "removed": True}
+
+
+def set_member_enabled(name: str, enabled: bool) -> dict:
+    pool = load_pool()
+    for m in pool.get("members") or []:
+        if m.get("name") == name:
+            m["enabled"] = bool(enabled)
+            save_pool(pool)
+            return {"name": name, "enabled": bool(enabled)}
+    raise ControlError(f"подписка '{name}' не найдена")
+
+
+def set_active_count(n: int) -> dict:
+    """Ровно n активных подписок: уже включённые сохраняются, остальные по порядку."""
+    pool = load_pool()
+    members = pool.get("members") or []
+    if not members:
+        raise ControlError("в пуле нет подписок")
+    n = int(n)
+    if n < 0 or n > len(members):
+        raise ControlError(f"активных может быть 0..{len(members)}")
+    enabled_names = [m["name"] for m in members if m.get("enabled", True)]
+    order = enabled_names + [m["name"] for m in members if m["name"] not in enabled_names]
+    chosen = set(order[:n])
+    for m in members:
+        m["enabled"] = m["name"] in chosen
+    save_pool(pool)
+    return {"active": n, "total": len(members),
+            "enabled": [m["name"] for m in members if m.get("enabled")]}
+
+
+# ---------- параметры пула ----------
+
+POOL_OPTION_RANGES = {
+    "check_interval_sec": (5, 3600),
+    "check_timeout_sec": (2, 120),
+    "service_check_interval_sec": (30, 86400),
+}
+
+
+def set_front_port(port: int) -> dict:
+    port = int(port)
+    if not (1024 <= port <= 65535):
+        raise ControlError("порт должен быть 1024..65535")
+    pool = load_pool()
+    if port == config.PORT:
+        raise ControlError(f"порт {port} занят веб-панелью neko-pool")
+    for m in pool.get("members") or []:
+        if port in (m.get("mixed_port"), m.get("clash_port")):
+            raise ControlError(f"порт {port} занят member'ом {m.get('name')}")
+    old = pool.get("front_port")
+    pool["front_port"] = port
+    save_pool(pool)
+    return {"front_port": port, "old": old}
+
+
+def set_pool_option(key: str, value) -> dict:
+    if key not in POOL_OPTION_RANGES:
+        raise ControlError(f"неизвестный параметр пула: {key}")
+    lo, hi = POOL_OPTION_RANGES[key]
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        raise ControlError(f"{key}: нужно число")
+    if not lo <= v <= hi:
+        raise ControlError(f"{key}: допустимо {lo}..{hi}")
+    pool = load_pool()
+    old = pool.get(key)
+    pool[key] = v
+    save_pool(pool)
+    return {"key": key, "value": v, "old": old}
+
+
+# ---------- сервис proxy-pool ----------
+
+def _systemctl(*args, timeout: float = 25.0):
+    if not shutil.which("systemctl"):
+        return 127, "", "systemctl недоступен"
+    try:
+        r = subprocess.run(["systemctl", "--user", *args], capture_output=True,
+                           text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def pool_service_state(unit: str = "proxy-pool") -> str:
+    code, out, _ = _systemctl("is-active", unit, timeout=8)
+    return out or ("unknown" if code else "inactive")
+
+
+def pool_service(action: str, unit: str = "proxy-pool") -> dict:
+    """start | stop | restart юнита proxy-pool. Явное действие пользователя!"""
+    if action not in ("start", "stop", "restart"):
+        raise ControlError("action: start | stop | restart")
+    code, out, err = _systemctl(action, unit)
+    return {"ok": code == 0, "action": action, "unit": unit,
+            "message": (out or err)[:300], "state": pool_service_state(unit)}
+
+
+def snapshot() -> dict:
+    """Полный срез для трея/веба/MCP."""
+    pool = load_pool()
+    return {
+        "pool": {
+            "front_port": pool.get("front_port"),
+            "check_interval_sec": pool.get("check_interval_sec"),
+            "check_url": pool.get("check_url"),
+            "check_timeout_sec": pool.get("check_timeout_sec"),
+            "service_check_interval_sec": pool.get("service_check_interval_sec"),
+            "services": pool.get("services") or [],
+        },
+        "settings": settings(),
+        "subscriptions": list_subscriptions(),
+        "hiddify": {"detected": detect_hiddify(), "run": hiddify_path_for_run(),
+                    "configured": settings().get("hiddify_bin") or ""},
+        "service": {"unit": "proxy-pool", "state": pool_service_state()},
+    }

@@ -3,6 +3,11 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
 async function api(path, opts) {
+  opts = opts || {};
+  const method = (opts.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    opts.headers = Object.assign({'X-NekoPool-Client': '1'}, opts.headers || {});
+  }
   const res = await fetch(path, opts);
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return res.json();

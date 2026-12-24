@@ -34,6 +34,28 @@ def probes_file() -> Path:
     return APP_DATA_DIR / "probes.json"
 
 
+#: Настройки приложения (настраиваются из трея/веба/MCP)
+DEFAULT_SETTINGS = {
+    "hiddify_bin": "",           # путь к HiddifyCli; пусто = автопоиск
+    "hiddify_app": "",           # путь к GUI Hiddify (не обязательно)
+    "smart_enabled": False,      # умный выбор «сервис/сайт → лучшая нода»
+    "smart_port": 12336,         # порт smart-фронта (отдельный от front_port)
+    "smart_interval_sec": 300,   # период перепроверки лучших нод
+    "smart_top_k": 5,            # сколько топ-кандидатов реально перепроверять
+    "smart_auto_sites": True,    # авто-изучать частые сайты из SNI
+    "auto_site_threshold": 20,   # обращений, после которых сайт считается частым
+    "notifications": False,      # уведомления о смене чемпиона/событиях
+    "language": "ru",            # язык интерфейса: ru | en
+    "theme": "dark",             # тема интерфейса
+    "autostart": False,          # автозапуск приложения при входе
+}
+
+
+def settings_file() -> Path:
+    """Пользовательские настройки: APP_DATA_DIR/settings.json."""
+    return APP_DATA_DIR / "settings.json"
+
+
 def probe_targets() -> list[dict]:
     """Цели проб: probes.json пользователя, иначе дефолтные из probes.DEFAULT_TARGETS."""
     from .probes import DEFAULT_TARGETS

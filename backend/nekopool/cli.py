@@ -1,4 +1,4 @@
-"""CLI: neko-pool app | status | collect-once."""
+"""CLI: neko-pool app | status | collect-once | probes-once | sub | set | pool | hiddify | tray."""
 from __future__ import annotations
 
 import argparse
@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, db
+from . import config, control, db
 from .collector import Collector
 from .probes import ProbeRunner
 
@@ -142,14 +142,99 @@ def cmd_app() -> int:
     return 0
 
 
+def cmd_sub(args) -> int:
+    try:
+        if args.action == "ls":
+            for s in control.list_subscriptions():
+                mark = "✓" if s["enabled"] else "·"
+                print(f"{mark} {s['name']:<8} нод {s['nodes']:>5}  mixed:{s['mixed_port']}  "
+                      f"clash:{s['clash_port']}  {s['source']}")
+            act = sum(1 for s in control.list_subscriptions() if s["enabled"])
+            print(f"активных: {act}/{len(control.list_subscriptions())}")
+        elif args.action == "add":
+            r = control.add_subscription(args.name, args.source)
+            print(f"✓ добавлена '{r['name']}': {r['nodes']} нод, mixed:{r['mixed_port']}, clash:{r['clash_port']}")
+            print("  изменения вступят после: neko-pool pool restart (или кнопка «Применить»)")
+        elif args.action == "rm":
+            control.remove_subscription(args.name)
+            print(f"✓ удалена '{args.name}' (примените: neko-pool pool restart)")
+    except control.ControlError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_set(args) -> int:
+    updates = {}
+    for kv in args.pairs:
+        if "=" not in kv:
+            print(f"ошибка: '{kv}' — нужен формат key=value", file=sys.stderr)
+            return 1
+        k, v = kv.split("=", 1)
+        updates[k.strip()] = v
+    try:
+        cur = control.save_settings(updates)
+    except control.ControlError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps({k: cur[k] for k in updates}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_pool(args) -> int:
+    try:
+        if args.action == "state":
+            print(control.pool_service_state())
+        elif args.action == "apply":
+            r = control.pool_service("restart")
+            print(("✓ применено" if r["ok"] else "✗ ошибка") + f" — {r['state']} {r['message']}")
+            return 0 if r["ok"] else 1
+        else:
+            r = control.pool_service(args.action)
+            print(("✓" if r["ok"] else "✗") + f" {r['action']}: {r['state']} {r['message']}")
+            return 0 if r["ok"] else 1
+    except control.ControlError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_hiddify() -> int:
+    d = control.detect_hiddify()
+    run = control.hiddify_path_for_run()
+    print(f"обнаружен: {d or '—'}")
+    print(f"используется: {run}")
+    return 0
+
+
+def cmd_tray() -> int:
+    from .tray import run_tray
+    return run_tray()
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="neko-pool",
-                                 description="NekoPool — наблюдатель за VPN-пулом proxy-pool")
+                                 description="NekoPool — наблюдатель и пульт управления VPN-пулом")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("app", help="запустить сервер мониторинга (по умолчанию :8790)")
     sub.add_parser("status", help="краткий статус в терминал")
     sub.add_parser("collect-once", help="один проход коллектора и выход")
     sub.add_parser("probes-once", help="один проход LLM-проб и выход")
+    sub.add_parser("tray", help="икона в трее + окно настроек (GTK3)")
+
+    sp = sub.add_parser("sub", help="подписки: ls | add | rm")
+    sp.add_argument("action", choices=["ls", "add", "rm"])
+    sp.add_argument("name", nargs="?")
+    sp.add_argument("source", nargs="?", help="путь к JSON-подписке или URL")
+
+    st = sub.add_parser("set", help="настройки: key=value ...")
+    st.add_argument("pairs", nargs="+")
+
+    pp = sub.add_parser("pool", help="сервис proxy-pool: state | start | stop | restart | apply")
+    pp.add_argument("action", choices=["state", "start", "stop", "restart", "apply"], nargs="?",
+                    default="state")
+
+    sub.add_parser("hiddify", help="показать найденный HiddifyCli")
     args = ap.parse_args(argv)
     if args.cmd == "app":
         return cmd_app()
@@ -159,6 +244,16 @@ def main(argv=None) -> int:
         return cmd_collect_once()
     if args.cmd == "probes-once":
         return cmd_probes_once()
+    if args.cmd == "tray":
+        return cmd_tray()
+    if args.cmd == "sub":
+        return cmd_sub(args)
+    if args.cmd == "set":
+        return cmd_set(args)
+    if args.cmd == "pool":
+        return cmd_pool(args)
+    if args.cmd == "hiddify":
+        return cmd_hiddify()
     return 2
 
 
