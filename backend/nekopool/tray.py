@@ -151,6 +151,13 @@ class PoolCanvas(Gtk.DrawingArea):
         cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
         cr.close_path()
 
+    @staticmethod
+    def _bez(p0, p1, p2, p3, s):
+        """Точка на кубической безье при параметре s (0..1)."""
+        mt = 1.0 - s
+        return (mt ** 3 * p0[0] + 3 * mt * mt * s * p1[0] + 3 * mt * s * s * p2[0] + s ** 3 * p3[0],
+                mt ** 3 * p0[1] + 3 * mt * mt * s * p1[1] + 3 * mt * s * s * p2[1] + s ** 3 * p3[1])
+
     def on_draw(self, _w, cr):
         alloc = self.get_allocation()
         W, H = max(alloc.width, 400), max(alloc.height, 180)
@@ -209,13 +216,45 @@ class PoolCanvas(Gtk.DrawingArea):
             x = x0 + (x1 - x0) * (i / max(1, n - 1) if n > 1 else 0.5)
             pts.append((x, yc, s))
 
-        # линии от входа к members
+        # ---- линии от входа к members: толщина — трафик, точки — соединения ----
+        traffic = smart.get("traffic") or {}
+        tmembers = traffic.get("members") or {}
         for x, y, s in pts:
-            cr.set_source_rgba(0.45, 0.40, 0.75, 0.18)
-            cr.set_line_width(1.4)
-            cr.move_to(bx + bw - 8, by + bh)
-            cr.curve_to(bx + bw + 20, y - 30, x - 30, y - 40, x, y - 16)
+            name = s.get("name")
+            stt = tmembers.get(name) or {}
+            conns = int(stt.get("conns") or 0)
+            nbytes = int(stt.get("bytes") or 0)
+            if conns > 0:
+                alpha = min(0.85, 0.30 + 0.12 * math.log2(1 + nbytes / 512.0))
+                lw = 1.4 + min(4.5, 1.1 * math.log2(1 + nbytes / 1024.0))
+                col = (0.55, 0.50, 0.92, alpha)
+            else:
+                lw = 1.3
+                col = (0.45, 0.40, 0.75, 0.16)
+            p1 = (bx + bw + 20, y - 30 + 2.5 * math.sin(t * 1.7 + x * 0.05))
+            p2 = (x - 30, y - 40 + 2.5 * math.sin(t * 2.3 + y * 0.05 + 1.3))
+            p0 = (bx + bw - 8, by + bh)
+            p3 = (x, y - 16)
+            cr.set_source_rgba(*col)
+            cr.set_line_width(lw)
+            cr.move_to(*p0)
+            cr.curve_to(p1[0], p1[1], p2[0], p2[1], p3[0], p3[1])
             cr.stroke()
+            if conns > 0:
+                ndots = max(1, min(9, conns))
+                spd = 0.35 + min(0.8, nbytes / 400000.0)
+                for k in range(ndots):
+                    ph = (t * spd + k / ndots + (x % 7) * 0.07) % 1.0
+                    px, py = self._bez(p0, p1, p2, p3, ph)
+                    cr.set_source_rgba(0.80, 0.70, 1.0, 0.9 * (1 - abs(ph - 0.5)))
+                    cr.arc(px, py, 2.0 + (0.6 if nbytes > 30000 else 0.0), 0, 2 * math.pi)
+                    cr.fill()
+        if traffic:
+            total_b = sum(int(v.get("bytes") or 0) for v in tmembers.values())
+            cr.set_font_size(10)
+            cr.set_source_rgba(0.55, 0.80, 0.70, 0.9)
+            cr.move_to(W - 300, 26)
+            cr.show_text(f"трафик 20с: {total_b / 1024:.0f} КБ · соед: {int(traffic.get('active') or 0)}")
 
         for x, y, s in pts:
             name = s.get("name")
@@ -287,17 +326,18 @@ class PoolCanvas(Gtk.DrawingArea):
                     cr.move_to(x - len(server) * 4.3 / 2, y + 61.5)
                     cr.show_text(server)
 
-        # ---- бегущие точки: вход → чемпион ----
-        for x, y, s in pts:
-            if s.get("name") != champ_name:
-                continue
-            for k in range(5):
-                ph = (t * 0.55 + k * 0.2) % 1.0
-                px = bx + bw + (x - bx - bw) * ph
-                py = (by + bh) + (y - 16 - by - bh) * ph + math.sin(ph * math.pi) * 14
-                cr.set_source_rgba(0.75, 0.62, 1.0, 0.85 * (1 - abs(ph - 0.5)))
-                cr.arc(px, py, 2.4, 0, 2 * math.pi)
-                cr.fill()
+        # ---- бегущие точки: вход → чемпион (если трафика ещё нет) ----
+        if not tmembers:
+            for x, y, s in pts:
+                if s.get("name") != champ_name:
+                    continue
+                for k in range(5):
+                    ph = (t * 0.55 + k * 0.2) % 1.0
+                    px = bx + bw + (x - bx - bw) * ph
+                    py = (by + bh) + (y - 16 - by - bh) * ph + math.sin(ph * math.pi) * 14
+                    cr.set_source_rgba(0.75, 0.62, 1.0, 0.85 * (1 - abs(ph - 0.5)))
+                    cr.arc(px, py, 2.4, 0, 2 * math.pi)
+                    cr.fill()
 
         # ---- цели умного выбора (бейджи у member'ов) ----
         targets = [tt for tt in (smart.get("targets") or []) if tt.get("assign_member")]
@@ -361,6 +401,8 @@ class SettingsWindow(Gtk.Window):
         self._sig_targets = None
         self._sig_sites = None
         self._stats_ver = -1
+        self._pending_lang = None
+        self._pending_lang_ts = 0.0
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         outer.set_border_width(10)
@@ -390,6 +432,23 @@ class SettingsWindow(Gtk.Window):
         self.lbl_msg.set_line_wrap(True)
         outer.pack_start(self.lbl_msg, False, False, 0)
         apply_lang_tree(self, self.lang)
+        self._anim_id = GLib.timeout_add(60, self._anim_tick)
+        self.connect("destroy", self._on_win_destroy)
+
+    def _on_win_destroy(self, *_a):
+        try:
+            GLib.source_remove(self._anim_id)
+        except Exception:
+            pass
+
+    def _anim_tick(self):
+        """Плавная анимация канвы (~16 к/с) независимо от опроса API."""
+        try:
+            if self.nb.get_current_page() == 0:
+                self.canvas.queue_draw()
+        except Exception:
+            pass
+        return True
 
     def t(self, s: str) -> str:
         return tr(self.lang, s)
@@ -684,6 +743,17 @@ class SettingsWindow(Gtk.Window):
         self.lbl_smart_state.set_xalign(0)
         box.pack_start(self.lbl_smart_state, False, False, 0)
 
+        byp = Gtk.Box(spacing=6)
+        byp.pack_start(Gtk.Label(label="Исключения (напрямую, через запятую):"), False, False, 0)
+        self.ent_bypass = Gtk.Entry()
+        self.ent_bypass.set_placeholder_text("*.vk.com, vk.com, *.rutube.ru, …")
+        self.ent_bypass.set_hexpand(True)
+        byp.pack_start(self.ent_bypass, True, True, 0)
+        b_byp = Gtk.Button(label="Сохранить")
+        b_byp.connect("clicked", self._on_save_bypass)
+        byp.pack_start(b_byp, False, False, 0)
+        box.pack_start(byp, False, False, 0)
+
         box.pack_start(Gtk.Label(label="Цели (сервисы из pool.json + свои сайты):"), False, False, 0)
         sw = Gtk.ScrolledWindow()
         sw.set_min_content_height(150)
@@ -752,9 +822,13 @@ class SettingsWindow(Gtk.Window):
         self.spin_svc_int = Gtk.SpinButton()
         self.spin_svc_int.set_range(30, 86400)
         gp.attach(self.spin_svc_int, 1, 2, 1, 1)
+        gp.attach(Gtk.Label(label="Порт выхода (front):"), 0, 3, 1, 1)
+        self.spin_front = Gtk.SpinButton()
+        self.spin_front.set_range(1024, 65535)
+        gp.attach(self.spin_front, 1, 3, 1, 1)
         b_save_pool = Gtk.Button(label="Сохранить параметры пула")
         b_save_pool.connect("clicked", self._on_save_pool)
-        gp.attach(b_save_pool, 2, 2, 2, 1)
+        gp.attach(b_save_pool, 2, 2, 2, 2)
         frame_p.add(gp)
         box.pack_start(frame_p, False, False, 0)
 
@@ -890,31 +964,56 @@ class SettingsWindow(Gtk.Window):
         if svc.get("enabled"):
             state = "работает" if svc.get("front_running") else "запускается"
             bind = "порт слушается" if svc.get("front_bound") else (svc.get("front_error") or "порт не слушается")
+            stats = svc.get("stats") or {}
+            traffic = smart.get("traffic") or {}
+            tr_bytes = sum(int(v.get("bytes") or 0) for v in (traffic.get("members") or {}).values())
+            direct = f", напрямую {stats.get('direct')}" if stats.get("direct") else ""
             self.lbl_smart_state.set_text(
                 f"smart-фронт: {state} · 127.0.0.1:{svc.get('port')} · {bind} · "
-                f"соединений: {(svc.get('stats') or {}).get('connections', 0)} "
-                f"(smart {(svc.get('stats') or {}).get('smart', 0)}, чемпион {(svc.get('stats') or {}).get('champion', 0)})")
+                f"соединений: {stats.get('connections', 0)} "
+                f"(smart {stats.get('smart', 0)}, чемпион {stats.get('champion', 0)}{direct}) · "
+                f"активных: {traffic.get('active', stats.get('active', 0))} · {tr_bytes / 1024:.0f} КБ")
         else:
             self.lbl_smart_state.set_text("smart-выбор выключен")
+        if not self.ent_bypass.has_focus():
+            self.ent_bypass.set_text(str(smart.get("bypass") or ""))
 
         targets = smart.get("targets") or []
+        health = smart.get("health") or {}
         sig = json.dumps([[t.get("name"), t.get("enabled"), t.get("assign_member"), t.get("assign_node"),
+                           t.get("assign_ms"),
                            [(b.get("member"), b.get("node"), b.get("ms")) for b in (t.get("best") or [])]]
-                          for t in targets] + [t.get("url") for t in targets])
+                          for t in targets] + [t.get("url") for t in targets] + [health])
         if sig != self._sig_targets:
             self._sig_targets = sig
             for ch in self.targets_box.get_children():
                 self.targets_box.remove(ch)
             for t in targets:
                 row = Gtk.Box(spacing=6)
+
+                def mcol(m):
+                    return "#7bd88f" if health.get(m) else "#ff7b7b"
+
                 b = (t.get("best") or [])
-                best_txt = f"{b[0]['member']}:{b[0]['node']} ({b[0]['ms']}ms)" if b else "—"
+                if b:
+                    bm = b[0].get("member")
+                    best_txt = (f"<span foreground='{mcol(bm)}'>{GLib.markup_escape_text(str(bm))}</span>:"
+                                f"{GLib.markup_escape_text(str(b[0].get('node')))} "
+                                f"<span foreground='#7bd88f'>{b[0].get('ms')} ms</span>")
+                else:
+                    best_txt = "—"
                 asg = t.get("assign_member")
-                as_txt = f" → назначено {asg}:{t.get('assign_node')}" if asg else ""
+                if asg:
+                    as_ms = t.get("assign_ms")
+                    as_txt = (f" → <span foreground='{mcol(asg)}'>{GLib.markup_escape_text(str(asg))}</span>:"
+                              f"{GLib.markup_escape_text(str(t.get('assign_node')))}"
+                              + (f" <span foreground='#7bd88f'>{as_ms} ms</span>" if as_ms is not None else ""))
+                else:
+                    as_txt = ""
                 lbl = Gtk.Label()
                 lbl.set_markup(f"<b>{GLib.markup_escape_text(str(t.get('name')))}</b> "
                                f"<small>({GLib.markup_escape_text(str(t.get('kind') or ''))})</small>  "
-                               f"лучшая: {GLib.markup_escape_text(best_txt)}{GLib.markup_escape_text(as_txt)}")
+                               f"лучшая: {best_txt}{as_txt}")
                 lbl.set_xalign(0)
                 row.pack_start(lbl, True, True, 0)
                 bp = Gtk.Button(label="Подобрать")
@@ -974,6 +1073,8 @@ class SettingsWindow(Gtk.Window):
             self.ent_check_url.set_text(str(pool.get("check_url") or ""))
         if not self.spin_svc_int.has_focus():
             self.spin_svc_int.set_value(int(pool.get("service_check_interval_sec") or 300))
+        if not self.spin_front.has_focus():
+            self.spin_front.set_value(int(pool.get("front_port") or 12335))
         if not self.spin_smart_int.has_focus():
             self.spin_smart_int.set_value(int(settings.get("smart_interval_sec") or 300))
         if not self.spin_smart_topk.has_focus():
@@ -995,7 +1096,11 @@ class SettingsWindow(Gtk.Window):
         if not self.spin_tray_refresh.has_focus():
             self.spin_tray_refresh.set_value(int(settings.get("tray_refresh_sec") or 5))
         lang = settings.get("language") or "ru"
-        if self.combo_lang.get_active_text() != lang:
+        if self._pending_lang:
+            # сохранение языка в пути — не откатывать выбор пользователя в комбобоксе
+            if lang == self._pending_lang or time.time() - self._pending_lang_ts > 10:
+                self._pending_lang = None
+        if not self._pending_lang and self.combo_lang.get_active_text() != lang:
             self.combo_lang.set_active(0 if lang == "ru" else 1)
 
     # ---------------- действия ----------------
@@ -1076,6 +1181,13 @@ class SettingsWindow(Gtk.Window):
         self._bg(lambda: self.app.client.put("/api/control/settings", {"smart_port": port}),
                  f"порт smart-фронта: {port}")
 
+    def _on_save_bypass(self, *_):
+        val = self.ent_bypass.get_text().strip()
+
+        def do():
+            self.app.client.put("/api/control/settings", {"smart_bypass": val})
+        self._bg(do, "исключения сохранены")
+
     def _on_pick(self, _b, target):
         self._note(f"подбираю лучшую ноду для {target}…")
 
@@ -1128,12 +1240,16 @@ class SettingsWindow(Gtk.Window):
             ("service_check_interval_sec", int(self.spin_svc_int.get_value())),
         ]
         url = self.ent_check_url.get_text().strip()
+        front = int(self.spin_front.get_value())
+        cur_front = ((self.app.state or {}).get("pool") or {}).get("front_port")
 
         def do():
             for k, v in calls:
                 self.app.client.post("/api/control/pool-option", {"key": k, "value": v})
             if url:
                 self.app.client.post("/api/control/pool-option", {"key": "check_url", "value": url})
+            if front != cur_front:
+                self.app.client.post("/api/control/front-port", {"port": front})
         self._bg(do, "параметры пула сохранены (примените изменения)")
 
     def _on_save_app(self, *_):
@@ -1151,6 +1267,8 @@ class SettingsWindow(Gtk.Window):
             "tray_refresh_sec": int(self.spin_tray_refresh.get_value()),
         }
         self._apply_autostart(payload["autostart"])
+        self._pending_lang = payload["language"]
+        self._pending_lang_ts = time.time()
 
         def do():
             self.app.client.put("/api/control/settings", payload)
@@ -1232,19 +1350,6 @@ class TrayApp:
                 pass
         threading.Thread(target=put, daemon=True).start()
         self.refresh_now()
-
-    def _fetch_stats(self):
-        try:
-            self.stats = {
-                "checks": self.client.get("/api/checks", hours=self.period or 24),
-                "timeline": self.client.get("/api/timeline", limit=15, hours=self.period or 24),
-                "probes": self.client.get("/api/probes", hours=self.period or 24),
-                "coverage": self.client.get("/api/scan-coverage"),
-            }
-            self.stats_version += 1
-            self.stats_ts = time.time()
-        except ApiError:
-            pass
 
     def _ensure_app(self):
         """API недоступен — один раз попробовать поднять `neko-pool app` в фоне."""
@@ -1355,14 +1460,56 @@ class TrayApp:
         return False
 
     def _tick(self):
+        """Запустить фоновый опрос API — UI и анимация не блокируются."""
+        if getattr(self, "_fetching", False):
+            return True
+        self._fetching = True
+        threading.Thread(target=self._fetch_worker, daemon=True).start()
+        return True
+
+    def _fetch_worker(self):
+        out = {"err": None, "state": None, "status": None, "smart": None,
+               "current": None, "stats": None}
         try:
-            self.state = self.client.get("/api/control/state")
-            self.status = self.client.get("/api/status")
-            self.smart = self.client.get("/api/smart")
-            self.last_error = None
+            out["state"] = self.client.get("/api/control/state")
+            out["status"] = self.client.get("/api/status")
+            out["smart"] = self.client.get("/api/smart")
+            try:
+                out["current"] = self.client.get("/api/current-nodes")
+            except ApiError:
+                pass
+            settings = (out["state"] or {}).get("settings") or {}
+            refresh = float(settings.get("tray_refresh_sec") or 5)
+            if time.time() - self.stats_ts >= refresh:
+                hrs = self.period or 24
+                try:
+                    out["stats"] = {
+                        "checks": self.client.get("/api/checks", hours=hrs),
+                        "timeline": self.client.get("/api/timeline", limit=15, hours=hrs),
+                        "probes": self.client.get("/api/probes", hours=hrs),
+                        "coverage": self.client.get("/api/scan-coverage"),
+                    }
+                except ApiError:
+                    pass
         except ApiError as e:
-            self.last_error = str(e)
-        if self.last_error is None:
+            out["err"] = str(e)
+        GLib.idle_add(self._apply_tick, out)
+
+    def _apply_tick(self, out):
+        self._fetching = False
+        if out.get("err"):
+            self.last_error = out["err"]
+        else:
+            self.last_error = None
+            self.state = out.get("state")
+            self.status = out.get("status")
+            self.smart = out.get("smart")
+            if out.get("current") is not None:
+                self.current = out["current"]
+            if out.get("stats") is not None:
+                self.stats = out["stats"]
+                self.stats_version += 1
+                self.stats_ts = time.time()
             settings = (self.state or {}).get("settings") or {}
             new_lang = settings.get("language") or "ru"
             if new_lang != self.lang:
@@ -1370,13 +1517,6 @@ class TrayApp:
                 self.reload_window()
             if self.period is None:
                 self.period = int(settings.get("tray_period_hours") or 24)
-            refresh = float(settings.get("tray_refresh_sec") or 5)
-            if time.time() - self.stats_ts >= refresh:
-                self._fetch_stats()
-            try:
-                self.current = self.client.get("/api/current-nodes")
-            except ApiError:
-                pass
         try:
             self.window.update_view()
             badge = tray_badge(self.state, self.status) if not self.last_error else "—/—:—"
@@ -1408,7 +1548,7 @@ class TrayApp:
             pass
         if self.last_error and not self._app_spawned:
             self._ensure_app()
-        return True
+        return False
 
 
 def run_tray() -> int:

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import threading
 import time
@@ -151,8 +152,8 @@ def _clash_get(port: int, path: str, timeout: float = 6.0):
         return json.load(r)
 
 
-def clash_nodes(clash_port: int, selector: str = "proxy") -> tuple[list[str], str | None]:
-    d = _clash_get(clash_port, f"/proxies/{urllib.parse.quote(selector, safe='')}", timeout=5)
+def clash_nodes(clash_port: int, selector: str = "proxy", timeout: float = 5.0) -> tuple[list[str], str | None]:
+    d = _clash_get(clash_port, f"/proxies/{urllib.parse.quote(selector, safe='')}", timeout=timeout)
     nodes = [n for n in (d.get("all") or []) if isinstance(n, str)]
     return nodes, d.get("now")
 
@@ -248,23 +249,61 @@ def ensure_member_alive(conn, member: str, clash_port: int, ttl: float = ALIVE_T
     return len([1 for _, ms in results if ms is not None])
 
 
+def _bypass_patterns(bypass: str) -> list[str]:
+    txt = str(bypass or "").replace("\n", ",").replace(" ", ",").replace(";", ",")
+    return [p.strip().lower().rstrip(".") for p in txt.split(",") if p.strip()]
+
+
+def match_bypass(bypass: str, host: str) -> bool:
+    """Хост в списке исключений smart-фронта (идёт напрямую, мимо пула).
+
+    Маски: «vk.com» — точно этот хост; «*.vk.com» — сам домен и поддомены;
+    «.vk.com» — то же; полный fnmatch (напр. «*.userapi.com», «127.0.0.1»).
+    """
+    if not bypass or not host:
+        return False
+    host = str(host).strip().lower().rstrip(".")
+    for pat in _bypass_patterns(bypass):
+        if pat.startswith("*."):
+            base = pat[2:]
+            if host == base or host.endswith("." + base):
+                return True
+        elif pat.startswith("."):
+            if host == pat[1:] or host.endswith(pat):
+                return True
+        elif fnmatch.fnmatchcase(host, pat):
+            return True
+    return False
+
+
 def _candidates(conn, target_name: str, member: str, clash_port: int, out: list[str], top_n: int) -> list[str]:
-    """Кандидаты для пробы цели: прошлые лучшие → скан-кэш → живой скан."""
+    """Кандидаты для пробы цели: прошлые лучшие → скан-кэш → живые member_nodes → конфиг."""
     if out:
         return out[:top_n]
+    seen: list[str] = []
+
+    def add(seq):
+        for n in seq:
+            if n and n not in seen:
+                seen.append(n)
+
     prev = conn.execute(
         "SELECT node FROM smart_best WHERE target=? AND member=? ORDER BY ms ASC",
         (target_name, member)).fetchall()
-    cands = [r["node"] for r in prev if r["node"]]
-    if not cands:
-        cands = scan_candidates(member, target_name)
-    if not cands:
-        ensure_member_alive(conn, member, clash_port)
+    add([r["node"] for r in prev])
+    add(scan_candidates(member, target_name))
+    if len(seen) < top_n:
         rows = conn.execute(
-            "SELECT node FROM member_nodes WHERE member=? AND delay_ms IS NOT NULL ORDER BY delay_ms ASC LIMIT 30",
-            (member,)).fetchall()
-        cands = [r["node"] for r in rows]
-    return cands[:top_n]
+            "SELECT node FROM member_nodes WHERE member=? AND delay_ms IS NOT NULL "
+            "ORDER BY ts DESC, delay_ms ASC LIMIT 40", (member,)).fetchall()
+        add([r["node"] for r in rows])
+    if len(seen) < top_n:
+        try:
+            nodes, _ = clash_nodes(clash_port)
+            add(nodes[:40])
+        except Exception:
+            pass
+    return seen[:top_n]
 
 
 # ---------------- выбор и назначение ----------------
@@ -302,6 +341,30 @@ def pick_best(conn, target: str, top_k: int | None = None, timeout_ms: int = 400
     if jobs:
         with ThreadPoolExecutor(max_workers=min(32, len(jobs))) as ex:
             for (name, _cp, node), ms in ex.map(pr, jobs):
+                results_by_member[name].append((node, ms))
+
+    # 2b) второй шанс: у member'а все кандидаты умерли → добрать живых из member_nodes/конфига
+    need = [name for name, _, cands in plan
+            if cands and not any(ms is not None for _, ms in (results_by_member.get(name) or []))]
+    extra_jobs: list[tuple[str, int, str]] = []
+    for name, clash_port, _cands in plan:
+        if name not in need:
+            continue
+        tried = {n for n, _ in (results_by_member.get(name) or [])}
+        rows = conn.execute(
+            "SELECT node FROM member_nodes WHERE member=? AND delay_ms IS NOT NULL "
+            "ORDER BY delay_ms ASC LIMIT 60", (name,)).fetchall()
+        extra = [r["node"] for r in rows if r["node"] not in tried][:max(top_k, 5)]
+        if not extra:
+            try:
+                nodes, _ = clash_nodes(clash_port)
+            except Exception:
+                nodes = []
+            extra = [n for n in nodes if n not in tried][:max(top_k, 5)]
+        extra_jobs += [(name, clash_port, n) for n in extra]
+    if extra_jobs:
+        with ThreadPoolExecutor(max_workers=min(32, len(extra_jobs))) as ex:
+            for (name, _cp, node), ms in ex.map(pr, extra_jobs):
                 results_by_member[name].append((node, ms))
 
     # 3) итоги и запись — в основном потоке

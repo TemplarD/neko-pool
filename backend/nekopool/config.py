@@ -76,6 +76,7 @@ DEFAULT_SETTINGS = {
     "theme": "dark",             # тема интерфейса
     "autostart": False,          # автозапуск приложения при входе
     "supervisor_enabled": False, # встроенный супервизор пула вместо proxy-pool.service (Linux; Windows — всегда)
+    "smart_bypass": "",          # исключения smart-фронта: хосты напрямую (через запятую, * маска: *.vk.com,vk.com)
     "tray_stats_blocks": "champion,counters,members,services,timeline,llm,scan",  # блоки вкладки «Статистика» в трее
     "tray_period_hours": 24,     # период статистики в трее, ч
     "tray_refresh_sec": 5,       # обновление статистики в трее, с

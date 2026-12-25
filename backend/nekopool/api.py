@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import Body, FastAPI, Query
@@ -170,6 +171,52 @@ def create_app() -> FastAPI:
     def _smart_service():
         return getattr(app.state, "smart_service", None)
 
+    def _member_health() -> dict:
+        day_ago = time.time() - 86400
+        rows = _rows(
+            "SELECT c1.member, c1.ok FROM checks c1 WHERE c1.ts >= ? AND c1.ts = "
+            "(SELECT MAX(ts) FROM checks c2 WHERE c2.member = c1.member)", (day_ago,))
+        return {r["member"]: int(r.get("ok") or 0) for r in rows}
+
+    def _traffic_snapshot() -> dict:
+        """Трафик через smart-фронт за последние 20 с: по member'ам и хостам."""
+        svc = _smart_service()
+        front = getattr(svc, "front", None) if svc is not None else None
+        if front is None:
+            return {}
+        now = time.time()
+        ports: dict = {}
+        for s in control.list_subscriptions():
+            try:
+                ports[int(s.get("mixed_port") or 0)] = s.get("name")
+            except (TypeError, ValueError):
+                pass
+        members: dict = {}
+        hosts: dict = {}
+        for ev in list(front.recent):
+            try:
+                ts, host, port, kind, nbytes = ev[0], ev[1], ev[2], ev[3], ev[4]
+            except (IndexError, TypeError):
+                continue
+            if now - float(ts or 0) > 20.0:
+                continue
+            m = ports.get(port) if isinstance(port, int) else None
+            if m is None:
+                m = "direct" if kind == "direct" else (kind or "?")
+            e = members.setdefault(m, {"conns": 0, "bytes": 0})
+            e["conns"] += 1
+            e["bytes"] += int(nbytes or 0)
+            he = hosts.setdefault(str(host), {"conns": 0, "bytes": 0})
+            he["conns"] += 1
+            he["bytes"] += int(nbytes or 0)
+        return {
+            "active": int(front.stats.get("active") or 0),
+            "window_s": 20,
+            "members": members,
+            "hosts": sorted(({"host": h, **v} for h, v in hosts.items()),
+                            key=lambda x: x["bytes"], reverse=True)[:12],
+        }
+
     @app.get("/api/smart")
     def smart_state():
         conn = _smart_db()
@@ -182,6 +229,9 @@ def create_app() -> FastAPI:
                 "sites": smart.frequent_sites(conn, limit=30, min_hits=1),
                 "threshold": control.settings().get("auto_site_threshold"),
                 "routes": [{"suffix": s, "port": p, "target": t} for s, p, t in smart.routes(conn)],
+                "health": _member_health(),
+                "traffic": _traffic_snapshot(),
+                "bypass": control.settings().get("smart_bypass") or "",
             }
         finally:
             conn.close()
@@ -319,15 +369,16 @@ def create_app() -> FastAPI:
         now = time.time()
         if _cn_cache["data"] and now - _cn_cache["ts"] < 3.0:
             return _cn_cache["data"]
-        out = {}
-        for s in control.list_subscriptions():
+        subs = control.list_subscriptions()
+
+        def probe(s):
             name = s.get("name")
             info = {"member": name, "enabled": bool(s.get("enabled")), "node": None,
                     "server": None, "port": None, "country": None, "type": None}
             cp = s.get("clash_port")
             if cp:
                 try:
-                    _nodes, cur = smart.clash_nodes(int(cp))
+                    _nodes, cur = smart.clash_nodes(int(cp), timeout=1.5)
                     info["node"] = cur
                 except Exception:
                     pass
@@ -336,7 +387,13 @@ def create_app() -> FastAPI:
                 if ni:
                     info.update(server=ni.get("server"), port=ni.get("port"),
                                 country=ni.get("country"), type=ni.get("type"))
-            out[name] = info
+            return info
+
+        out = {}
+        if subs:
+            with ThreadPoolExecutor(max_workers=min(8, max(1, len(subs)))) as ex:
+                for info in ex.map(probe, subs):
+                    out[info["member"]] = info
         _cn_cache["ts"], _cn_cache["data"] = now, out
         return out
 

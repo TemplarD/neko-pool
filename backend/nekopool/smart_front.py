@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import collections
 import json
 import socket
 import struct
@@ -30,14 +31,16 @@ def _recv_exact(conn: socket.socket, n: int) -> bytes:
     return buf
 
 
-def _pump(a: socket.socket, b: socket.socket) -> None:
-    """Двусторонний пассивный проброс байтов."""
+def _pump(a: socket.socket, b: socket.socket, entry: list | None = None) -> None:
+    """Двусторонний пассивный проброс байтов; entry[4] += переданные байты."""
     def pipe(src, dst):
         try:
             while True:
                 data = src.recv(65536)
                 if not data:
                     break
+                if entry is not None:
+                    entry[4] += len(data)
                 dst.sendall(data)
         except OSError:
             pass
@@ -77,8 +80,28 @@ class SmartFront(threading.Thread):
         self._srv: socket.socket | None = None
         self._lock = threading.Lock()
         self._routes_cache: tuple[float, list] = (0.0, [])
-        self.stats = {"connections": 0, "smart": 0, "champion": 0, "errors": 0}
+        self._bypass_cache: tuple[float, str] = (0.0, "")
+        self.recent = collections.deque(maxlen=4000)  # [ts, host, port, kind, bytes]
+        self.stats = {"connections": 0, "smart": 0, "champion": 0, "direct": 0,
+                      "errors": 0, "active": 0, "bytes": 0}
         self.bound = threading.Event()
+
+    def _new_entry(self, host: str, port: int | None, kind: str) -> list:
+        e = [time.time(), host, port, kind, 0]
+        self.recent.append(e)
+        return e
+
+    def _bypass_now(self) -> str:
+        now = time.time()
+        ts, val = self._bypass_cache
+        if now - ts > 2.0:
+            try:
+                from . import control
+                val = str(control.settings().get("smart_bypass") or "")
+            except Exception:
+                val = val or ""
+            self._bypass_cache = (now, val)
+        return val
 
     # ---------- маршруты ----------
     def _routes(self) -> list:
@@ -103,6 +126,8 @@ class SmartFront(threading.Thread):
         return routes
 
     def pick_upstream(self, host: str) -> tuple[int | None, str]:
+        if smart.match_bypass(self._bypass_now(), host):
+            return None, "direct"
         port = smart.match_host(self._routes(), host)
         if port:
             return port, "smart"
@@ -127,6 +152,7 @@ class SmartFront(threading.Thread):
             except OSError:
                 break
             self.stats["connections"] += 1
+            self.stats["active"] += 1
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
         try:
             srv.close()
@@ -155,6 +181,7 @@ class SmartFront(threading.Thread):
         except (OSError, struct.error):
             pass
         finally:
+            self.stats["active"] = max(0, self.stats["active"] - 1)
             try:
                 conn.close()
             except OSError:
@@ -172,6 +199,8 @@ class SmartFront(threading.Thread):
             self.stats["smart"] += 1
         elif kind == "champion":
             self.stats["champion"] += 1
+        elif kind == "direct":
+            self.stats["direct"] += 1
 
     # ---------- HTTP ----------
     def _handle_http(self, conn: socket.socket) -> None:
@@ -207,6 +236,50 @@ class SmartFront(threading.Thread):
                         break
         host = host.strip().lower()
         port, kind = self.pick_upstream(host)
+        if kind == "direct":
+            dport = 443
+            if method.upper() == "CONNECT":
+                try:
+                    dport = int(target.rsplit(":", 1)[1])
+                except (IndexError, ValueError):
+                    dport = 443
+            else:
+                try:
+                    dport = urllib.parse.urlparse(target).port or 80
+                except ValueError:
+                    dport = 80
+            try:
+                up = socket.create_connection((host, dport), timeout=10)
+            except OSError:
+                self.stats["errors"] += 1
+                try:
+                    conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                except OSError:
+                    pass
+                return
+            self._note(host, "direct")
+            entry = self._new_entry(host, dport, "direct")
+            try:
+                if method.upper() == "CONNECT":
+                    conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    if rest:
+                        up.sendall(rest)
+                else:
+                    u = urllib.parse.urlsplit(target)
+                    path = u.path or "/"
+                    if u.query:
+                        path += "?" + u.query
+                    head2 = (f"{method} {path} {parts[2]}".encode("latin1") + b"\r\n"
+                             + b"\r\n".join(lines[1:]))
+                    up.sendall(head2 + b"\r\n\r\n" + rest)
+                conn.settimeout(None)
+                _pump(conn, up, entry)
+            finally:
+                try:
+                    up.close()
+                except OSError:
+                    pass
+            return
         if not port:
             try:
                 conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
@@ -223,10 +296,11 @@ class SmartFront(threading.Thread):
                 pass
             return
         self._note(host, kind)
+        entry = self._new_entry(host, port, kind)
         try:
             up.sendall(head + b"\r\n\r\n" + rest)
             conn.settimeout(None)
-            _pump(conn, up)
+            _pump(conn, up, entry)
         finally:
             try:
                 up.close()
@@ -264,6 +338,26 @@ class SmartFront(threading.Thread):
             return
         host = host.strip().lower()
         port, kind = self.pick_upstream(host)
+        if kind == "direct":
+            dport = int.from_bytes(port_bytes, "big")
+            try:
+                up = socket.create_connection((host, dport), timeout=10)
+            except OSError:
+                self.stats["errors"] += 1
+                conn.sendall(b"\x05\x05\x00\x01" + b"\x00" * 6)
+                return
+            try:
+                self._note(host, "direct")
+                entry = self._new_entry(host, dport, "direct")
+                conn.sendall(b"\x05\x00\x00\x01" + b"\x00" * 6)
+                conn.settimeout(None)
+                _pump(conn, up, entry)
+            finally:
+                try:
+                    up.close()
+                except OSError:
+                    pass
+            return
         if not port:
             conn.sendall(b"\x05\x05\x00\x01" + b"\x00" * 6)
             return
@@ -295,8 +389,9 @@ class SmartFront(threading.Thread):
             if rep != 0:
                 return
             self._note(host, kind)
+            entry = self._new_entry(host, port, kind)
             conn.settimeout(None)
-            _pump(conn, up)
+            _pump(conn, up, entry)
         finally:
             try:
                 up.close()

@@ -208,15 +208,36 @@ MIGRATIONS = [
 ]
 
 
+SCHEMA_VERSION = 1
+
+
 def connect(path: str | Path) -> sqlite3.Connection:
-    """Открыть (и при необходимости создать) БД со схемой."""
+    """Открыть (и при необходимости создать) БД со схемой.
+
+    WAL + большой busy_timeout: конкурентные читатели/писатель не ловят
+    «database is locked». executescript(SCHEMA) выполняется только при
+    создании/обновлении схемы (user_version), а не на каждом connect —
+    иначе каждый запрос API брал бы write-lock.
+    """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p), timeout=15, check_same_thread=False)
+    conn = sqlite3.connect(str(p), timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=15000")
-    conn.executescript(SCHEMA)
-    _migrate(conn)
+    conn.execute("PRAGMA busy_timeout=30000")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    except sqlite3.OperationalError:
+        ver = 0
+    if ver < SCHEMA_VERSION:
+        conn.executescript(SCHEMA)
+        _migrate(conn)
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        conn.commit()
     return conn
 
 

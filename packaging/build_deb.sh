@@ -83,11 +83,12 @@ Recommends: fonts-dejavu-core
 Suggests: hiddify, sing-box
 Maintainer: TemplarD <85034279+TemplarD@users.noreply.github.com>
 Homepage: https://github.com/TemplarD/neko-pool
-Description: NekoPool — пульт и наблюдатель VPN-пула proxy-pool
- Веб-панель и трей: чемпион/failover, подписки (файл/URL), активные members,
- умный выбор лучшей ноды под сервис/сайт (цели из pool.json + сайты, частые сайты),
- LLM-пробы (llama.cpp / OpenRouter / TokenRouter), история и хроника событий.
- Включает MCP-сервер neko-pool-mcp для управления агентами.
+Description: NekoPool - VPN pool control panel and watcher
+ Web panel and tray for a local proxy pool (proxy-pool): champion/failover,
+ subscriptions (file or URL, bulk add), active members, smart selection of the
+ best node per service or site (pool.json targets + custom sites + frequent
+ sites), LLM probes (llama.cpp / OpenRouter / TokenRouter), history and event
+ timeline. Includes the neko-pool-mcp server for agent control.
 EOF
 
 # 7. postinst постинстал

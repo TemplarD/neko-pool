@@ -369,3 +369,112 @@ def test_smart_runner_respects_disabled(env, monkeypatch):
     runner = smart.SmartRunner(env.conn, interval=1)
     out = runner.run_once()
     assert out["enabled"] is False and out["picked"] == []
+
+
+def test_match_bypass():
+    b = "vk.com, *.rutube.ru, .ok.ru, 127.0.0.1, *.userapi.com"
+    assert smart.match_bypass(b, "vk.com") is True
+    assert smart.match_bypass(b, "www.vk.com") is False
+    assert smart.match_bypass(b, "rutube.ru") is True
+    assert smart.match_bypass(b, "cdn.rutube.ru") is True
+    assert smart.match_bypass(b, "ok.ru") is True
+    assert smart.match_bypass(b, "video.ok.ru") is True
+    assert smart.match_bypass(b, "127.0.0.1") is True
+    assert smart.match_bypass(b, "api.userapi.com") is True
+    assert smart.match_bypass(b, "notvk.com") is False
+    assert smart.match_bypass("", "vk.com") is False
+
+
+def test_pick_best_retries_when_prev_best_dies(env):
+    smart.ensure_targets(env.conn)
+    p1 = smart.pick_best(env.conn, "youtube")
+    assert p1["best"] == {"member": "b", "node": "b2", "ms": 90}
+    # b2 умер: старый код брал только prev-кандидата (b2) и member b выпадал
+    env.clash_b.delays["b2"] = None
+    env.clash_b.delays["b1"] = 110
+    p2 = smart.pick_best(env.conn, "youtube")
+    assert p2["best"] == {"member": "b", "node": "b1", "ms": 110}
+
+
+def test_pick_best_no_live_nodes(env):
+    smart.ensure_targets(env.conn)
+    for d in (env.clash_a.delays, env.clash_b.delays):
+        for k in list(d):
+            d[k] = None
+    p = smart.pick_best(env.conn, "youtube")
+    assert p["best"] is None
+    assert all("node" not in e for e in p["per_member"])
+
+
+class _EchoServer:
+    """Прямой TCP-эхо-сервер (цель для bypass-соединения)."""
+
+    def __init__(self):
+        self.srv = socket.socket()
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(16)
+        self.port = self.srv.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(c,), daemon=True).start()
+
+    @staticmethod
+    def _handle(c):
+        try:
+            while True:
+                d = c.recv(4096)
+                if not d:
+                    break
+                c.sendall(b"DIRECT:" + d)
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def close(self):
+        self.srv.close()
+
+
+def test_smart_front_bypass_goes_direct(env, monkeypatch):
+    from nekopool import control as ctl
+    echo = _EchoServer()
+    monkeypatch.setattr(ctl, "settings", lambda: {"smart_bypass": "127.0.0.1"})
+    front = SmartFront(port=_free_port(), hits=smart.HitCounter(),
+                       routes_fn=lambda: [("youtube.com", echo.port, "youtube")])
+    front.start()
+    assert front.bound.wait(3)
+    try:
+        # HTTP CONNECT напрямую
+        s = socket.create_connection(("127.0.0.1", front.port), timeout=5)
+        s.sendall(f"CONNECT 127.0.0.1:{echo.port} HTTP/1.1\r\nHost: 127.0.0.1:{echo.port}\r\n\r\n".encode())
+        data = _recv_until(s, b"200 ")
+        assert b"200 Connection Established" in data
+        s.sendall(b"hi")
+        assert s.recv(100) == b"DIRECT:hi"
+        s.close()
+        assert front.stats["direct"] == 1 and front.stats["smart"] == 0
+        # SOCKS5 напрямую
+        s = socket.create_connection(("127.0.0.1", front.port), timeout=5)
+        s.sendall(b"\x05\x01\x00")
+        assert s.recv(2) == b"\x05\x00"
+        host = b"127.0.0.1"
+        s.sendall(b"\x05\x01\x00\x03" + bytes([len(host)]) + host + echo.port.to_bytes(2, "big"))
+        resp = s.recv(10)
+        assert resp[0] == 5 and resp[1] == 0
+        s.sendall(b"yo")
+        assert s.recv(100) == b"DIRECT:yo"
+        s.close()
+        assert front.stats["direct"] == 2
+        time.sleep(0.2)
+        ev = [e for e in front.recent if e[3] == "direct"]
+        assert len(ev) == 2 and all(e[4] >= 2 for e in ev)
+    finally:
+        front.stop()
+        echo.close()

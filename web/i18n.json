@@ -184,6 +184,9 @@
     "подписка добавлена (примените изменения)": "subscription added (apply changes)",
     "Изменения подписок/порта/настроек сохраняются в конфиг пула и вступают в силу после «Применить» (перезапуск proxy-pool).": "Subscription/port/setting changes are saved to the pool config and take effect after “Apply” (proxy-pool restart).",
     "ошибка": "error",
-    "примените изменения": "apply changes"
+    "примените изменения": "apply changes",
+    "Порт выхода (front):": "Exit port (front):",
+    "Исключения (напрямую, через запятую):": "Bypass (direct, comma-separated):",
+    "исключения сохранены": "bypass saved"
   }
 }

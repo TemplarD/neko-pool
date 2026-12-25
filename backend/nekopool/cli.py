@@ -128,7 +128,7 @@ def cmd_app() -> int:
                           poll_interval=config.POLL_INTERVAL)
     t = threading.Thread(target=collector.run_forever, daemon=True, name="collector")
     t.start()
-    prober = ProbeRunner(conn, config.probe_targets(),
+    prober = ProbeRunner(_open(), config.probe_targets(),
                          interval=config.PROBE_INTERVAL, timeout=config.PROBE_TIMEOUT,
                          retention_days=config.CHECK_RETENTION_DAYS)
     tp = threading.Thread(target=prober.run_forever, daemon=True, name="prober")
@@ -136,7 +136,7 @@ def cmd_app() -> int:
     app = create_app()
     app.state.probe_runner = prober
     from .smart_front import SmartService
-    smart_service = SmartService(conn)
+    smart_service = SmartService(_open())
     smart_service.start()
     app.state.smart_service = smart_service
     supervisor = None

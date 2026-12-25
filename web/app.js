@@ -315,9 +315,12 @@ $$('#nav button').forEach(btn => {
 
 /* ---------- пульт: управление пулом, подписки, умный выбор, настройки ---------- */
 const ctlMsg = t => { const el = $('#ctl-msg'); if (el) el.textContent = t; };
+let ctlBusy = false;
 async function ctlAct(fn, okMsg) {
+  ctlBusy = true;
   try { await fn(); ctlMsg(tr(okMsg)); await loaders.control(); }
   catch (e) { ctlMsg(tr('ошибка') + ': ' + e.message); }
+  finally { ctlBusy = false; }
 }
 const sanitizeName = h => String(h).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'site';
 
@@ -388,6 +391,7 @@ loaders.control = async () => {
       catch (e) { ctlMsg('ошибка: ' + e.message); }
     });
     $('#ctl-save').addEventListener('click', () => ctlAct(async () => {
+      const newLang = $('#ctl-lang').value || 'ru';
       await api('/api/control/pool-option', {method: 'POST', body: JSON.stringify({key: 'check_interval_sec', value: parseInt($('#ctl-check-int').value, 10)})});
       await api('/api/control/pool-option', {method: 'POST', body: JSON.stringify({key: 'check_timeout_sec', value: parseInt($('#ctl-check-to').value, 10)})});
       await api('/api/control/pool-option', {method: 'POST', body: JSON.stringify({key: 'service_check_interval_sec', value: parseInt($('#ctl-svc-int').value, 10)})});
@@ -399,12 +403,14 @@ loaders.control = async () => {
         smart_interval_sec: parseInt($('#ctl-smart-int').value, 10),
         smart_top_k: parseInt($('#ctl-smart-topk').value, 10),
         auto_site_threshold: parseInt($('#ctl-threshold').value, 10),
-        language: $('#ctl-lang').value,
+        language: newLang,
         notifications: $('#ctl-notify').checked,
         supervisor_enabled: $('#ctl-supervisor').checked,
       })});
-      applyDomLang($('#ctl-lang').value || 'ru');
+      applyDomLang(newLang);
     }, 'настройки сохранены'));
+    $('#ctl-bypass-save').addEventListener('click', () => ctlAct(
+      put('/api/control/settings', {smart_bypass: $('#ctl-bypass').value.trim()}), 'исключения сохранены'));
   }
   try {
     const [st, sm] = await Promise.all([api('/api/control/state'), api('/api/smart')]);
@@ -426,16 +432,28 @@ loaders.control = async () => {
     if (document.activeElement !== $('#ctl-smart-en')) $('#ctl-smart-en').checked = !!settings.smart_enabled;
     if (document.activeElement !== $('#ctl-smart-port')) $('#ctl-smart-port').value = settings.smart_port || 12336;
     const ss = sm.service || {};
+    const sst = ss.stats || {};
+    const trf = sm.traffic || {};
+    const trBytes = Object.values(trf.members || {}).reduce((a, v) => a + (v.bytes || 0), 0);
     $('#ctl-smart-state').textContent = ss.enabled
-      ? `фронт ${ss.front_running ? 'работает' : 'не запущен'}${ss.front_bound ? ', порт слушается' : ''}${ss.front_error ? ' — ' + ss.front_error : ''}`
+      ? `фронт ${ss.front_running ? 'работает' : 'не запущен'}${ss.front_bound ? ', порт слушается' : ''}${ss.front_error ? ' — ' + ss.front_error : ''} · соед ${sst.connections || 0} (smart ${sst.smart || 0}, чемпион ${sst.champion || 0}${sst.direct ? ', напрямую ' + sst.direct : ''}) · активно ${trf.active != null ? trf.active : (sst.active || 0)} · ${Math.round(trBytes / 1024)} КБ`
       : 'выключен';
+    if (document.activeElement !== $('#ctl-bypass')) $('#ctl-bypass').value = sm.bypass || '';
+    const health = sm.health || {};
+    const mcls = m => (health[m] ? 'ok' : 'bad');
     $('#ctl-targets tbody').innerHTML = (sm.targets || []).map(t => {
       const b = (t.best || [])[0];
+      const best = b
+        ? `<span class="${mcls(b.member)}">${esc(b.member)}</span>:${esc(b.node)} <span class="ok">${b.ms} ms</span>`
+        : '—';
+      const asg = t.assign_member
+        ? `<span class="${mcls(t.assign_member)}">${esc(t.assign_member)}</span>:${esc(t.assign_node)}${t.assign_ms != null ? ` <span class="ok">${t.assign_ms} ms</span>` : ''}`
+        : '—';
       return `<tr>
         <td><b>${esc(t.name)}</b></td><td>${esc(t.kind || '')}</td>
         <td title="${esc(t.url || '')}">${esc((t.url || '').slice(0, 44))}</td>
-        <td>${b ? esc(b.member + ':' + b.node + ' (' + b.ms + 'ms)') : '—'}</td>
-        <td>${t.assign_member ? esc(t.assign_member + ':' + t.assign_node) : '—'}</td>
+        <td>${best}</td>
+        <td>${asg}</td>
         <td style="white-space:nowrap">
           <button data-tpick="${esc(t.name)}">Подобрать</button>
           ${t.assign_member ? `<button data-tclear="${esc(t.name)}">Сбросить</button>` : ''}
@@ -458,7 +476,7 @@ loaders.control = async () => {
   } catch (e) { ctlMsg('ошибка: ' + e.message); }
 };
 setInterval(() => {
-  if (currentTab !== 'control') return;
+  if (currentTab !== 'control' || ctlBusy) return;
   const ae = document.activeElement;
   if (ae && $('#tab-control').contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT')) return;
   loaders.control();
