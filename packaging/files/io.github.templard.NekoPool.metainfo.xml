@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.templard.NekoPool</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>NekoPool</name>
+  <developer id="io.github.templard">
+    <name>TemplarD</name>
+  </developer>
+  <summary>VPN pool control panel and watcher</summary>
+  <summary xml:lang="ru">Пульт и наблюдатель VPN-пула proxy-pool</summary>
+  <description>
+    <p>
+      NekoPool is a control panel and watcher for a local proxy pool (proxy-pool):
+      champion and failover, subscriptions, smart node selection for a service or site,
+      LLM endpoint probes, history and event timeline.
+    </p>
+    <ul>
+      <li>Subscriptions from files or URLs, active member count, exit port</li>
+      <li>Smart pick: best subscription and node for a service or site</li>
+      <li>Tray icon and settings window with an animated pool diagram</li>
+      <li>LLM probes, node scan, event timeline</li>
+      <li>MCP server for agents</li>
+    </ul>
+    <p xml:lang="ru">
+      NekoPool — пульт и наблюдатель VPN-пула proxy-pool: чемпион и failover, подписки
+      из файлов или URL, число активных member'ов, порт выхода, умный выбор лучшей
+      подписки и ноды под сервис или сайт.
+    </p>
+    <p xml:lang="ru">
+      Есть трей с окном настроек и анимированной схемой пула, компактная статистика,
+      LLM-пробы, скан нод, хроника событий и MCP-сервер для агентов.
+    </p>
+  </description>
+  <launchable type="desktop-id">neko-pool.desktop</launchable>
+  <url type="homepage">https://github.com/TemplarD/neko-pool</url>
+  <provides>
+    <binary>neko-pool</binary>
+  </provides>
+  <categories>
+    <category>Network</category>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+</component>

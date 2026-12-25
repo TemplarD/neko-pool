@@ -94,8 +94,12 @@ def t_subscriptions(args):
     if action == "list":
         return _j(c.get("/api/control/state").get("subscriptions"))
     if action == "add":
-        return _j(c.post("/api/control/subscriptions",
-                         {"name": args.get("name", ""), "source": args.get("source", "")}))
+        src = str(args.get("source") or "")
+        if args.get("sources") is not None or "\n" in src.strip():
+            return _j(c.post("/api/control/subscriptions",
+                             {"sources": args.get("sources") if args.get("sources") is not None else src}))
+        payload = {"name": args.get("name", ""), "source": src}
+        return _j(c.post("/api/control/subscriptions", payload))
     if action == "remove":
         return _j(c.delete(f"/api/control/subscriptions/{args.get('name', '')}"))
     if action in ("enable", "disable"):
@@ -230,10 +234,11 @@ TOOLS = [
     {"name": "pool_settings", "description": "Получить/изменить настройки приложения NekoPool.",
      "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["get", "set"]},
                                                       **_SETTING_PROPS}}},
-    {"name": "pool_subscriptions", "description": "Подписки: list | add (name, source=путь/URL) | remove | enable | disable.",
+    {"name": "pool_subscriptions", "description": "Подписки: list | add (name — необязательно, source=путь/URL; можно sources — несколько строк по одной) | remove | enable | disable.",
      "inputSchema": {"type": "object", "properties": {
          "action": {"type": "string", "enum": ["list", "add", "remove", "enable", "disable"]},
-         "name": {"type": "string"}, "source": {"type": "string", "description": "путь к JSON или URL подписки"}}}},
+         "name": {"type": "string"}, "source": {"type": "string", "description": "путь к JSON или URL подписки"},
+         "sources": {"type": "string", "description": "несколько адресов через перевод строки (для массового добавления)"}}}},
     {"name": "pool_active_count", "description": "Задать число активных подписок (member'ов пула).",
      "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}},
     {"name": "pool_front_port", "description": "Задать порт выхода (front_port, куда подключаются приложения).",

@@ -23,6 +23,7 @@ echo "▸ NekoPool $VERSION → .deb ($ARCH, python$PYSHORT)"
 rm -rf "$STAGE" "$DIST/neko-pool_${VERSION}_${ARCH}.deb"
 mkdir -p "$STAGE/DEBIAN" "$STAGE/opt/neko-pool" \
          "$STAGE/usr/bin" "$STAGE/usr/share/applications" \
+         "$STAGE/usr/share/metainfo" \
          "$STAGE/usr/share/icons/hicolor/scalable/apps" \
          "$STAGE/usr/share/neko-pool" "$STAGE/usr/lib/systemd/user" \
          "$STAGE/etc/xdg/autostart"
@@ -52,6 +53,7 @@ chmod 755 "$STAGE/usr/bin/neko-pool"
 
 # 5. Desktop, автозапуск трея, systemd user unit
 install -m 644 "$REPO/packaging/files/neko-pool.desktop" "$STAGE/usr/share/applications/"
+install -m 644 "$REPO/packaging/files/io.github.templard.NekoPool.metainfo.xml" "$STAGE/usr/share/metainfo/"
 install -m 644 "$REPO/packaging/files/neko-pool-tray.desktop" "$STAGE/etc/xdg/autostart/"
 install -m 644 "$REPO/packaging/files/neko-pool.service" "$STAGE/usr/lib/systemd/user/"
 

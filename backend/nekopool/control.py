@@ -6,12 +6,15 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from . import config
@@ -242,25 +245,85 @@ def build_member_config(source_path: str | Path, name: str, mixed_port: int,
 
 # ---------- подписки ----------
 
-def _fetch_url_subscription(name: str, url: str, timeout: float = 120.0) -> Path:
-    """URL-подписка: HiddifyCli build (умеет и ссылку) → локальный sing-box JSON."""
+def _download(url: str, timeout: float = 40.0) -> bytes:
+    """Скачать URL подписки (User-Agent как у клиентов, лимит 25 МБ)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "NekoPool/0.4 (subscription fetch)"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read(25 * 1024 * 1024)
+    except Exception as e:  # urllib.error / OSError / timeout
+        raise ControlError(f"не удалось скачать {url}: {e}")
+    if not data:
+        raise ControlError(f"пустой ответ от {url}")
+    return data
+
+
+def _maybe_b64(text: str) -> str:
+    """Если это base64 от списка ссылок — декодировать; иначе вернуть как есть."""
+    t = text.strip()
+    if "://" in t:
+        return t
+    try:
+        pad = t + "=" * (-len(t) % 4)
+        d = base64.b64decode(pad, validate=False).decode("utf-8", "replace")
+        if "://" in d:
+            return d
+    except Exception:
+        pass
+    return t
+
+
+def _parse_links(links_text: str) -> dict:
+    """Список ссылок (vless://, vmess://, trojan://, ss://, hysteria2:// …) → sing-box JSON.
+
+    Конвертирует `HiddifyCli parse <файл> -o parsed.json` (вывод относительный от -D!).
+    """
     binp = hiddify_path_for_run()
-    if not Path(binp).is_file() and not shutil.which(binp):
-        raise ControlError("HiddifyCli не найден — укажите путь в настройке hiddify_bin")
+    if not (Path(binp).is_file() or shutil.which(binp)):
+        raise ControlError("для списков ссылок нужен HiddifyCli (не найден)")
+    with tempfile.TemporaryDirectory(prefix="nekopool_parse_") as td:
+        src = Path(td) / "links.txt"
+        src.write_text(links_text, encoding="utf-8")
+        out = Path(td) / "parsed.json"
+        try:
+            r = subprocess.run([binp, "-D", td, "parse", str(src), "-o", "parsed.json"],
+                               capture_output=True, text=True, timeout=240)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise ControlError(f"HiddifyCli parse: {e}")
+        if r.returncode != 0 or not out.is_file():
+            msg = (r.stderr or r.stdout or "").strip().splitlines()
+            raise ControlError("HiddifyCli parse: " + (msg[-1][:200] if msg else "ошибка"))
+        try:
+            return json.loads(out.read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise ControlError(f"HiddifyCli parse: плохой JSON: {e}")
+
+
+def _fetch_url_subscription(name: str, url: str, timeout: float = 120.0) -> Path:
+    """URL-подписка → локальный sing-box JSON (subs/<name>.json).
+
+    Поддержка: sing-box JSON (outbounds), список ссылок vless://…, base64-список ссылок.
+    """
+    text = _download(url).decode("utf-8", "replace")
+    parsed = None
+    try:
+        j = json.loads(text)
+        if isinstance(j, dict) and j.get("outbounds"):
+            parsed = j
+    except ValueError:
+        parsed = None
+    if parsed is None:
+        links = _maybe_b64(text)
+        if "://" not in links:
+            raise ControlError("формат не распознан: ожидается sing-box JSON, "
+                               "список vless://… или base64-список ссылок")
+        parsed = _parse_links(links)
+    if count_nodes(parsed) == 0:
+        raise ControlError("в подписке нет нод")
     subs_dir = config.POOL_DATA_DIR / "subs"
     subs_dir.mkdir(parents=True, exist_ok=True)
     target = subs_dir / f"{name}.json"
-    with tempfile.TemporaryDirectory(prefix="nekopool_sub_") as td:
-        out = Path(td) / "built.json"
-        try:
-            r = subprocess.run([binp, "-D", td, "build", "-c", url, "-o", str(out)],
-                               capture_output=True, text=True, timeout=timeout)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise ControlError(f"не удалось получить подписку {name}: {e}")
-        if r.returncode != 0 or not out.is_file():
-            msg = (r.stderr or r.stdout or "").strip().replace("\n", " ")[:300]
-            raise ControlError(f"не удалось получить подписку {name}: {msg or 'пустой ответ'}")
-        shutil.copyfile(out, target)
+    _write_json_atomic(target, parsed)
     return target
 
 
@@ -299,19 +362,46 @@ def list_subscriptions() -> list[dict]:
     return out
 
 
-def add_subscription(name: str, source: str, enabled: bool = True) -> dict:
-    """Добавить подписку: файл (JSON sing-box) или URL."""
-    name = (name or "").strip().lower()
-    if not NAME_RE.match(name):
-        raise ControlError("имя подписки: строчные латинские буквы/цифры/_- (до 24 символов)")
-    pool = load_pool()
-    sources = load_sources()
-    if any(m.get("name") == name for m in pool.get("members") or []) or name in sources:
-        raise ControlError(f"подписка '{name}' уже существует")
+def _auto_name(source: str, taken: set[str]) -> str:
+    """Имя подписки из имени файла/URL: top100.txt → top100, URL без имени → домен + номер."""
+    if source.startswith(("http://", "https://")):
+        try:
+            p = urllib.parse.urlparse(source)
+        except ValueError:
+            p = None
+        stem = Path(urllib.parse.unquote(p.path)).stem if p and p.path else ""
+        if stem and stem.lower() not in ("index", "sub", "subscription"):
+            base = stem
+        else:
+            base = (p.hostname or "sub").split(".")[0] if p else "sub"
+    else:
+        base = Path(source).stem or "sub"
+    slug = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")[:20].strip("-") or "sub"
+    name = slug
+    i = 2
+    while name in taken:
+        suffix = f"-{i}"
+        name = slug[:24 - len(suffix)].rstrip("-") + suffix
+        i += 1
+    return name
 
+
+def add_subscription(name: str = "", source: str = "", enabled: bool = True) -> dict:
+    """Добавить подписку: файл (JSON sing-box) или URL. name пустое → авто-имя."""
+    name = (name or "").strip().lower()
     source = (source or "").strip()
     if not source:
         raise ControlError("нужен путь к файлу или URL подписки")
+    pool = load_pool()
+    sources = load_sources()
+    taken = {m.get("name") for m in pool.get("members") or []} | set(sources)
+    if not name:
+        name = _auto_name(source, taken)
+    if not NAME_RE.match(name):
+        raise ControlError("имя подписки: строчные латинские буквы/цифры/_- (до 24 символов)")
+    if name in taken:
+        raise ControlError(f"подписка '{name}' уже существует")
+
     if source.startswith(("http://", "https://")):
         path = _fetch_url_subscription(name, source)
     else:
@@ -342,6 +432,24 @@ def add_subscription(name: str, source: str, enabled: bool = True) -> dict:
     save_pool(pool)
     return {"name": name, "source": str(path), "nodes": n,
             "mixed_port": mixed, "clash_port": clash}
+
+
+def add_subscriptions(text_or_list) -> dict:
+    """Массовое добавление: строки (URL/пути, по одной в строке) → подписки с авто-именами."""
+    if isinstance(text_or_list, str):
+        lines = text_or_list.splitlines()
+    else:
+        lines = [str(x) for x in (text_or_list or [])]
+    items = [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+    added, errors = [], []
+    for src in items:
+        try:
+            added.append(add_subscription("", src))
+        except ControlError as e:
+            errors.append({"source": src, "error": str(e)})
+    if not items:
+        raise ControlError("список пуст — нужны URL или пути по одной строке")
+    return {"added": added, "errors": errors}
 
 
 def remove_subscription(name: str) -> dict:

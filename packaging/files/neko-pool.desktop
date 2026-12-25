@@ -1,7 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=NekoPool
-Comment=Пульт и наблюдатель VPN-пула proxy-pool
+Name[ru]=NekoPool
+GenericName=VPN pool control panel
+GenericName[ru]=Пульт VPN-пула
+Comment=VPN pool control panel and watcher
+Comment[ru]=Пульт и наблюдатель VPN-пула proxy-pool
 Exec=neko-pool tray
 Icon=neko-pool
 Terminal=false

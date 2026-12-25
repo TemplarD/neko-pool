@@ -29,6 +29,38 @@ def _rows(sql: str, params=()) -> list[dict]:
         conn.close()
 
 
+_nodeinfo_cache: dict = {}
+
+
+def _member_node_info(member: str, tag: str) -> dict | None:
+    """Параметры ноды (server/port/type/country) из конфига member'а по тегу.
+
+    Таблица nodes дедуплицирует ноды по hash (общий тег для разных подписок может
+    перезаписываться), поэтому для «текущей ноды» читаем конфиг файлом (кэш по mtime).
+    """
+    from .nodesync import country_from_tag
+    p = config.POOL_DATA_DIR / "members" / f"{member}.json"
+    try:
+        mtime = p.stat().st_mtime
+    except OSError:
+        return None
+    c = _nodeinfo_cache.get(member)
+    if not c or c[0] != mtime:
+        idx: dict = {}
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        for ob in cfg.get("outbounds") or []:
+            if isinstance(ob, dict) and ob.get("tag") and ob.get("server") is not None:
+                idx[ob["tag"]] = {"server": ob.get("server"), "port": ob.get("server_port"),
+                                  "type": ob.get("type"),
+                                  "country": country_from_tag(ob.get("tag") or "")}
+        _nodeinfo_cache[member] = (mtime, idx)
+        c = _nodeinfo_cache[member]
+    return c[1].get(tag)
+
+
 def create_app() -> FastAPI:
     app = FastAPI(title="NekoPool", docs_url="/api/docs", openapi_url="/api/openapi.json")
 
@@ -50,8 +82,11 @@ def create_app() -> FastAPI:
     def control_state():
         snap = control.snapshot()
         sup = getattr(app.state, "supervisor", None)
+        snap["service"]["mode"] = "supervisor" if sup is not None else "systemd"
         if sup is not None:
             snap["supervisor"] = dict(getattr(sup, "state", {}), alive=sup.is_alive())
+            if sup.is_alive():
+                snap["service"]["state"] = "active"
         return snap
 
     @app.put("/api/control/settings")
@@ -60,7 +95,12 @@ def create_app() -> FastAPI:
 
     @app.post("/api/control/subscriptions")
     def control_add_subscription(payload: dict = Body(...)):
-        return _control(control.add_subscription, payload.get("name", ""), payload.get("source", ""))
+        src = str(payload.get("source") or "")
+        bulk = payload.get("sources") if payload.get("sources") is not None else ("\n" in src.strip() or None)
+        if bulk:
+            return _control(control.add_subscriptions,
+                            payload.get("sources") if payload.get("sources") is not None else src)
+        return _control(control.add_subscription, payload.get("name", ""), src)
 
     @app.delete("/api/control/subscriptions/{name}")
     def control_del_subscription(name: str):
@@ -270,6 +310,35 @@ def create_app() -> FastAPI:
             "services": (services or {}).get("members"),
             "counts": counts,
         }
+
+    _cn_cache = {"ts": 0.0, "data": {}}
+
+    @app.get("/api/current-nodes")
+    def current_nodes():
+        """Текущая нода каждого member'а (Clash API `now`) + её параметры из БД."""
+        now = time.time()
+        if _cn_cache["data"] and now - _cn_cache["ts"] < 3.0:
+            return _cn_cache["data"]
+        out = {}
+        for s in control.list_subscriptions():
+            name = s.get("name")
+            info = {"member": name, "enabled": bool(s.get("enabled")), "node": None,
+                    "server": None, "port": None, "country": None, "type": None}
+            cp = s.get("clash_port")
+            if cp:
+                try:
+                    _nodes, cur = smart.clash_nodes(int(cp))
+                    info["node"] = cur
+                except Exception:
+                    pass
+            if info["node"]:
+                ni = _member_node_info(name, info["node"])
+                if ni:
+                    info.update(server=ni.get("server"), port=ni.get("port"),
+                                country=ni.get("country"), type=ni.get("type"))
+            out[name] = info
+        _cn_cache["ts"], _cn_cache["data"] = now, out
+        return out
 
     @app.get("/api/checks")
     def checks(member: str | None = None, hours: float = 24, limit: int = 5000):

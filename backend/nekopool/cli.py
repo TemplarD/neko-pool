@@ -140,11 +140,15 @@ def cmd_app() -> int:
     smart_service.start()
     app.state.smart_service = smart_service
     supervisor = None
-    if os.name == "nt" or os.environ.get("NEKOPOOL_SUPERVISOR") == "1":
+    if (os.name == "nt" or os.environ.get("NEKOPOOL_SUPERVISOR") == "1"
+            or control.settings().get("supervisor_enabled")):
         from .pool_supervisor import PoolSupervisor
         supervisor = PoolSupervisor()
         supervisor.start()
         app.state.supervisor = supervisor
+        if os.name != "nt" and control.pool_service_state() == "active":
+            print("[neko-pool] ⚠ встроенный супервизор включён, но proxy-pool.service ещё активен — "
+                  "остановите его: systemctl --user disable --now proxy-pool", file=sys.stderr)
     try:
         uvicorn.run(app, host="127.0.0.1", port=config.PORT, log_level="warning")
     finally:
@@ -166,7 +170,20 @@ def cmd_sub(args) -> int:
             act = sum(1 for s in control.list_subscriptions() if s["enabled"])
             print(f"активных: {act}/{len(control.list_subscriptions())}")
         elif args.action == "add":
-            r = control.add_subscription(args.name, args.source)
+            if not args.name and not args.source:
+                # список из stdin (по строке): neko-pool sub add < list.txt
+                res = control.add_subscriptions(sys.stdin.read())
+                for a in res["added"]:
+                    print(f"✓ {a['name']}: {a['nodes']} нод (mixed:{a['mixed_port']}, clash:{a['clash_port']})")
+                for e in res["errors"]:
+                    print(f"✗ {e['source']}: {e['error']}", file=sys.stderr)
+                print("  изменения вступят после: neko-pool pool restart (или кнопка «Применить»)")
+                return 0 if not res["errors"] else 1
+            if args.source:
+                name, src = args.name, args.source
+            else:  # один аргумент — это источник, имя авто
+                name, src = "", args.name
+            r = control.add_subscription(name, src)
             print(f"✓ добавлена '{r['name']}': {r['nodes']} нод, mixed:{r['mixed_port']}, clash:{r['clash_port']}")
             print("  изменения вступят после: neko-pool pool restart (или кнопка «Применить»)")
         elif args.action == "rm":

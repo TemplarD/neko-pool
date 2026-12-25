@@ -57,6 +57,7 @@ cat > "$BUILD/python/python38._pth" <<'EOF'
 python38.zip
 .
 Lib\site-packages
+..\app
 import site
 EOF
 
@@ -69,7 +70,11 @@ cp "$REPO/assets/neko-pool.svg" "$BUILD/assets/neko-pool.svg"
 cp "$REPO/windows/write_settings.py" "$BUILD/app/write_settings.py"
 cat > "$BUILD/app/neko-pool.py" <<'EOF'
 """NekoPool launcher для Windows: pythonw neko-pool.py [app|tray|status|...]"""
+import os
 import sys
+
+# python-embeddable с ._pth игнорирует каталог скрипта — добавляем его в sys.path сами
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from nekopool.cli import main
 

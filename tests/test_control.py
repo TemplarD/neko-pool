@@ -148,3 +148,85 @@ def test_snapshot(env):
     assert s["pool"]["front_port"] == 12335
     assert len(s["subscriptions"]) == 1 and s["subscriptions"][0]["name"] == "a"
     assert "service" in s and "hiddify" in s and "settings" in s
+
+
+def test_auto_name_from_file(env, tmp_path):
+    src = _write_source(tmp_path / "top100.txt")
+    r = control.add_subscription("", str(src))
+    assert r["name"] == "top100"
+    r2 = control.add_subscription("", str(src))
+    assert r2["name"] == "top100-2"
+
+
+def test_bulk_add_subscriptions(env, tmp_path):
+    a = _write_source(tmp_path / "first.json")
+    b = _write_source(tmp_path / "second.json")
+    res = control.add_subscriptions(f"{a}\n# комментарий\n\n{b}\n/tmp/definitely-missing.json")
+    assert [x["name"] for x in res["added"]] == ["first", "second"]
+    assert len(res["errors"]) == 1 and "definitely-missing" in res["errors"][0]["source"]
+    with pytest.raises(control.ControlError):
+        control.add_subscriptions("  \n# только комментарий\n")
+
+
+def test_maybe_b64():
+    import base64
+    links = "vless://abc@1.2.3.4:443?type=tcp#n1\nvless://def@1.2.3.5:443#n2"
+    assert "vless://" in control._maybe_b64(links)
+    assert "vless://" in control._maybe_b64(base64.b64encode(links.encode()).decode())
+    assert control._maybe_b64("just random text") == "just random text"
+
+
+def test_url_subscription_json(env):
+    import http.server
+    import json as _json
+    import threading
+    payload = _json.dumps({"outbounds": [
+        {"type": "vless", "tag": "node-a", "server": "1.2.3.4", "server_port": 443, "uuid": "x"},
+    ]}).encode()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/subs/top100.txt"
+        r = control.add_subscription("", url)
+        assert r["name"] == "top100" and r["nodes"] == 1
+        assert r["source"].endswith("top100.json")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_url_subscription_bad_format(env):
+    import http.server
+    import threading
+    payload = b"just some text without links"
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/subs/bad.txt"
+        with pytest.raises(control.ControlError):
+            control.add_subscription("", url)
+    finally:
+        srv.shutdown()
+        srv.server_close()

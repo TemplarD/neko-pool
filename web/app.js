@@ -13,6 +13,37 @@ async function api(path, opts) {
   return res.json();
 }
 
+/* ---------- i18n: словарь ru→en в web/i18n.json ---------- */
+let LANG = 'ru';
+let I18N = {};
+const tr = s => (I18N[LANG] && I18N[LANG][s]) || s;
+function applyDomLang(lang) {
+  LANG = lang || 'ru';
+  const dict = I18N[LANG] || {};
+  const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (w.nextNode()) nodes.push(w.currentNode);
+  for (const n of nodes) {
+    const src = n._i18nSrc !== undefined ? n._i18nSrc : (n._i18nSrc = n.nodeValue);
+    const key = src.trim();
+    if (!key) continue;
+    const tv = dict[key];
+    if (tv !== undefined) n.nodeValue = src.replace(key, tv);
+  }
+  document.querySelectorAll('[placeholder]').forEach(el => {
+    const src = el._i18nSrcPh !== undefined ? el._i18nSrcPh : (el._i18nSrcPh = el.getAttribute('placeholder'));
+    const tv = dict[src];
+    if (tv !== undefined) el.setAttribute('placeholder', tv);
+  });
+  document.documentElement.lang = LANG;
+}
+async function initI18n() {
+  try { I18N = await (await fetch('i18n.json')).json(); } catch (e) { I18N = {}; }
+  let lang = 'ru';
+  try { lang = ((await api('/api/control/state')).settings || {}).language || 'ru'; } catch (e) { /* ru */ }
+  applyDomLang(lang);
+}
+
 const fmtTime = ts => new Date(ts * 1000).toLocaleTimeString();
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
@@ -285,8 +316,8 @@ $$('#nav button').forEach(btn => {
 /* ---------- пульт: управление пулом, подписки, умный выбор, настройки ---------- */
 const ctlMsg = t => { const el = $('#ctl-msg'); if (el) el.textContent = t; };
 async function ctlAct(fn, okMsg) {
-  try { await fn(); ctlMsg(okMsg); await loaders.control(); }
-  catch (e) { ctlMsg('ошибка: ' + e.message); }
+  try { await fn(); ctlMsg(tr(okMsg)); await loaders.control(); }
+  catch (e) { ctlMsg(tr('ошибка') + ': ' + e.message); }
 }
 const sanitizeName = h => String(h).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'site';
 
@@ -332,10 +363,12 @@ loaders.control = async () => {
       post('/api/control/active-count', {n: parseInt($('#ctl-active').value || '0', 10)}),
       `активных подписок: ${$('#ctl-active').value}`));
     $('#ctl-sub-add').addEventListener('click', () => ctlAct(async () => {
-      await api('/api/control/subscriptions', {method: 'POST', body: JSON.stringify({
-        name: $('#ctl-sub-name').value.trim(), source: $('#ctl-sub-src').value.trim()})});
+      const src = $('#ctl-sub-src').value.trim();
+      const nm = $('#ctl-sub-name').value.trim();
+      const body = /\n/.test(src) ? {sources: src} : (nm ? {name: nm, source: src} : {source: src});
+      await api('/api/control/subscriptions', {method: 'POST', body: JSON.stringify(body)});
       $('#ctl-sub-name').value = ''; $('#ctl-sub-src').value = '';
-    }, 'подписка добавлена (примените изменения)'));
+    }, 'подписка(и) добавлена(ы) (примените изменения)'));
     $('#ctl-front-set').addEventListener('click', () => ctlAct(
       post('/api/control/front-port', {port: parseInt($('#ctl-front-port').value, 10)}),
       'порт выхода сохранён (примените изменения)'));
@@ -368,7 +401,9 @@ loaders.control = async () => {
         auto_site_threshold: parseInt($('#ctl-threshold').value, 10),
         language: $('#ctl-lang').value,
         notifications: $('#ctl-notify').checked,
+        supervisor_enabled: $('#ctl-supervisor').checked,
       })});
+      applyDomLang($('#ctl-lang').value || 'ru');
     }, 'настройки сохранены'));
   }
   try {
@@ -418,6 +453,7 @@ loaders.control = async () => {
     }
     if (document.activeElement !== $('#ctl-lang')) $('#ctl-lang').value = settings.language || 'ru';
     if (document.activeElement !== $('#ctl-notify')) $('#ctl-notify').checked = !!settings.notifications;
+    if (document.activeElement !== $('#ctl-supervisor')) $('#ctl-supervisor').checked = !!settings.supervisor_enabled;
     ctlBind();
   } catch (e) { ctlMsg('ошибка: ' + e.message); }
 };
@@ -427,3 +463,5 @@ setInterval(() => {
   if (ae && $('#tab-control').contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT')) return;
   loaders.control();
 }, 5000);
+
+initI18n();

@@ -105,8 +105,8 @@
     </div>
     <div id="ctl-subs" class="card"></div>
     <div class="filters">
-      <input id="ctl-sub-name" placeholder="имя (a-z0-9_-)" size="10">
-      <input id="ctl-sub-src" placeholder="путь к JSON-подписке или URL" size="42">
+      <input id="ctl-sub-name" placeholder="имя (необязательно)" size="14">
+      <textarea id="ctl-sub-src" rows="2" placeholder="URL или путь к подписке — можно несколько строк, по одному адресу в строке"></textarea>
       <button id="ctl-sub-add">Добавить подписку</button>
     </div>
 
@@ -150,6 +150,7 @@
       <label>порог сайта <input id="ctl-threshold" type="number" min="1" max="100000" style="width:70px"></label>
       <label>язык <select id="ctl-lang"><option>ru</option><option>en</option></select></label>
       <label><input type="checkbox" id="ctl-notify"> уведомления</label>
+      <label><input type="checkbox" id="ctl-supervisor"> встроенный супервизор пула (без proxy-pool.service)</label>
       <button id="ctl-save">Сохранить настройки</button>
     </div>
     <pre id="ctl-msg" class="card"></pre>
