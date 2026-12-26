@@ -403,6 +403,7 @@ class SettingsWindow(Gtk.Window):
         self._stats_ver = -1
         self._pending_lang = None
         self._pending_lang_ts = 0.0
+        self._lang_dirty = False
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         outer.set_border_width(10)
@@ -850,6 +851,7 @@ class SettingsWindow(Gtk.Window):
         self.combo_lang = Gtk.ComboBoxText()
         self.combo_lang.append_text("ru")
         self.combo_lang.append_text("en")
+        self.combo_lang.connect("changed", self._on_lang_changed)
         ga.attach(self.combo_lang, 3, 1, 1, 1)
         self.chk_notify = Gtk.CheckButton(label="Уведомления о событиях")
         ga.attach(self.chk_notify, 0, 2, 2, 1)
@@ -1100,7 +1102,8 @@ class SettingsWindow(Gtk.Window):
             # сохранение языка в пути — не откатывать выбор пользователя в комбобоксе
             if lang == self._pending_lang or time.time() - self._pending_lang_ts > 10:
                 self._pending_lang = None
-        if not self._pending_lang and self.combo_lang.get_active_text() != lang:
+        if (not self._pending_lang and not self._lang_dirty
+                and self.combo_lang.get_active_text() != lang):
             self.combo_lang.set_active(0 if lang == "ru" else 1)
 
     # ---------------- действия ----------------
@@ -1108,14 +1111,29 @@ class SettingsWindow(Gtk.Window):
         self.lbl_msg.set_markup(
             f"<span foreground='{'#ff7b7b' if error else '#7bd88f'}'>{GLib.markup_escape_text(text)}</span>")
 
-    def _bg(self, fn, ok_msg: str):
+    def _bg(self, fn, ok_msg: str, on_ok=None):
+        """Выполнить fn в потоке; on_ok/сообщение — в главном потоке (GTK безопасно)."""
+        def done():
+            self._note(ok_msg)
+            if on_ok is not None:
+                try:
+                    on_ok()
+                except Exception:
+                    pass
+            self.app.refresh_now()
+            return False
+
         def worker():
             try:
                 fn()
-                GLib.idle_add(lambda: (self._note(ok_msg), self.app.refresh_now(), False)[2])
+                GLib.idle_add(done)
             except Exception as e:  # noqa
                 GLib.idle_add(lambda: (self._note(f"ошибка: {e}", True), False)[1])
         threading.Thread(target=worker, daemon=True).start()
+
+    def _on_lang_changed(self, combo):
+        if not self._loading:
+            self._lang_dirty = True
 
     def _on_apply(self, *_):
         self._bg(lambda: self.app.client.post("/api/control/service", {"action": "restart"}),
@@ -1161,10 +1179,12 @@ class SettingsWindow(Gtk.Window):
                 self.app.client.post("/api/control/subscriptions", {"sources": source})
             else:
                 self.app.client.post("/api/control/subscriptions", {"name": name, "source": source})
+
+        def cleared():
             self.ent_name.set_text("")
             buf.set_text("")
         self._bg(do, "подписки добавлены (примените изменения)" if bulk
-                 else "подписка добавлена (примените изменения)")
+                 else "подписка добавлена (примените изменения)", on_ok=cleared)
 
     def _on_smart_toggle(self, sw, state):
         if self._loading:
@@ -1215,9 +1235,11 @@ class SettingsWindow(Gtk.Window):
 
         def do():
             self.app.client.post("/api/smart/targets", {"name": name, "url": url})
+
+        def cleared():
             self.ent_t_name.set_text("")
             self.ent_t_url.set_text("")
-        self._bg(do, f"цель {name} добавлена")
+        self._bg(do, f"цель {name} добавлена", on_ok=cleared)
 
     def _on_site_to_target(self, _b, host):
         name = _sanitize_target_name(host)
@@ -1228,10 +1250,15 @@ class SettingsWindow(Gtk.Window):
         self._bg(do, f"сайт {host} добавлен как цель {name}")
 
     def _on_hiddify_find(self, *_):
+        found = {}
+
         def do():
             r = self.app.client.get("/api/control/hiddify")
-            self.ent_hiddify.set_text(r.get("detected") or "")
-        self._bg(do, "автопоиск Hiddify выполнен")
+            found["path"] = r.get("detected") or ""
+
+        def apply_found():
+            self.ent_hiddify.set_text(found.get("path") or "")
+        self._bg(do, "автопоиск Hiddify выполнен", on_ok=apply_found)
 
     def _on_save_pool(self, *_):
         calls = [
@@ -1272,7 +1299,11 @@ class SettingsWindow(Gtk.Window):
 
         def do():
             self.app.client.put("/api/control/settings", payload)
-        self._bg(do, "настройки сохранены")
+
+        def saved():
+            self._lang_dirty = False
+            self._pending_lang = None
+        self._bg(do, "настройки сохранены", on_ok=saved)
 
     def _apply_autostart(self, on: bool):
         """Создать/удалить ~/.config/autostart/neko-pool-tray.desktop."""

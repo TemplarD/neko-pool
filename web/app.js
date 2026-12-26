@@ -316,9 +316,19 @@ $$('#nav button').forEach(btn => {
 /* ---------- пульт: управление пулом, подписки, умный выбор, настройки ---------- */
 const ctlMsg = t => { const el = $('#ctl-msg'); if (el) el.textContent = t; };
 let ctlBusy = false;
+/* поля, которые пользователь менял, но ещё не сохранял: авто-refresh их не трогает */
+const ctlDirty = new Set();
+document.addEventListener('input', e => {
+  if (e.target && e.target.id && e.target.closest && e.target.closest('#tab-control')) ctlDirty.add(e.target.id);
+});
+document.addEventListener('change', e => {
+  if (e.target && e.target.id && e.target.closest && e.target.closest('#tab-control')) ctlDirty.add(e.target.id);
+});
+const setIfClean = (el, v) => { if (el && !ctlDirty.has(el.id) && document.activeElement !== el) el.value = v; };
+const setCheckedIfClean = (el, v) => { if (el && !ctlDirty.has(el.id) && document.activeElement !== el) el.checked = !!v; };
 async function ctlAct(fn, okMsg) {
   ctlBusy = true;
-  try { await fn(); ctlMsg(tr(okMsg)); await loaders.control(); }
+  try { await fn(); ctlDirty.clear(); ctlMsg(tr(okMsg)); await loaders.control(); }
   catch (e) { ctlMsg(tr('ошибка') + ': ' + e.message); }
   finally { ctlBusy = false; }
 }
@@ -426,11 +436,11 @@ loaders.control = async () => {
         <button data-subdel="${esc(s.name)}">✕</button>
       </div>`).join('') || '<span class="warn">подписок нет</span>';
     $('#ctl-active').max = Math.max(1, subs.length);
-    if (document.activeElement !== $('#ctl-active')) $('#ctl-active').value = subs.filter(s => s.enabled).length;
+    setIfClean($('#ctl-active'), subs.filter(s => s.enabled).length);
     $('#ctl-active-total').textContent = `из ${subs.length}`;
-    if (document.activeElement !== $('#ctl-front-port')) $('#ctl-front-port').value = pool.front_port || '';
-    if (document.activeElement !== $('#ctl-smart-en')) $('#ctl-smart-en').checked = !!settings.smart_enabled;
-    if (document.activeElement !== $('#ctl-smart-port')) $('#ctl-smart-port').value = settings.smart_port || 12336;
+    setIfClean($('#ctl-front-port'), pool.front_port || '');
+    if (!ctlDirty.has('ctl-smart-en') && document.activeElement !== $('#ctl-smart-en')) $('#ctl-smart-en').checked = !!settings.smart_enabled;
+    setIfClean($('#ctl-smart-port'), settings.smart_port || 12336);
     const ss = sm.service || {};
     const sst = ss.stats || {};
     const trf = sm.traffic || {};
@@ -438,7 +448,7 @@ loaders.control = async () => {
     $('#ctl-smart-state').textContent = ss.enabled
       ? `фронт ${ss.front_running ? 'работает' : 'не запущен'}${ss.front_bound ? ', порт слушается' : ''}${ss.front_error ? ' — ' + ss.front_error : ''} · соед ${sst.connections || 0} (smart ${sst.smart || 0}, чемпион ${sst.champion || 0}${sst.direct ? ', напрямую ' + sst.direct : ''}) · активно ${trf.active != null ? trf.active : (sst.active || 0)} · ${Math.round(trBytes / 1024)} КБ`
       : 'выключен';
-    if (document.activeElement !== $('#ctl-bypass')) $('#ctl-bypass').value = sm.bypass || '';
+    if (!ctlDirty.has('ctl-bypass') && document.activeElement !== $('#ctl-bypass')) $('#ctl-bypass').value = sm.bypass || '';
     const health = sm.health || {};
     const mcls = m => (health[m] ? 'ok' : 'bad');
     $('#ctl-targets tbody').innerHTML = (sm.targets || []).map(t => {
@@ -467,11 +477,11 @@ loaders.control = async () => {
                            ['#ctl-smart-topk', settings.smart_top_k], ['#ctl-threshold', settings.auto_site_threshold],
                            ['#ctl-check-int', pool.check_interval_sec], ['#ctl-check-to', pool.check_timeout_sec],
                            ['#ctl-check-url', pool.check_url], ['#ctl-svc-int', pool.service_check_interval_sec]]) {
-      const el = $(id); if (el && document.activeElement !== el) el.value = v ?? '';
+      setIfClean($(id), v ?? '');
     }
-    if (document.activeElement !== $('#ctl-lang')) $('#ctl-lang').value = settings.language || 'ru';
-    if (document.activeElement !== $('#ctl-notify')) $('#ctl-notify').checked = !!settings.notifications;
-    if (document.activeElement !== $('#ctl-supervisor')) $('#ctl-supervisor').checked = !!settings.supervisor_enabled;
+    setIfClean($('#ctl-lang'), settings.language || 'ru');
+    setCheckedIfClean($('#ctl-notify'), settings.notifications);
+    setCheckedIfClean($('#ctl-supervisor'), settings.supervisor_enabled);
     ctlBind();
   } catch (e) { ctlMsg('ошибка: ' + e.message); }
 };
