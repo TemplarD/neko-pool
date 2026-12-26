@@ -478,3 +478,24 @@ def test_smart_front_bypass_goes_direct(env, monkeypatch):
     finally:
         front.stop()
         echo.close()
+
+
+def test_site_hit_log_period(tmp_path):
+    conn = db.connect(tmp_path / "sm.db")
+    hc = smart.HitCounter()
+    hc.add("a.com"); hc.add("a.com"); hc.add("b.com")
+    assert hc.flush(conn) == 2
+    conn.execute("UPDATE site_hit_log SET ts = ts - 7200")  # состарим на 2 часа
+    conn.commit()
+    hc.add("b.com"); hc.flush(conn)
+    all_sites = smart.frequent_sites(conn, limit=10, min_hits=1)
+    assert {s["host"]: s["hits"] for s in all_sites} == {"a.com": 2, "b.com": 2}
+    now = time.time()
+    recent = smart.frequent_sites(conn, limit=10, min_hits=1, since=now - 60)
+    assert len(recent) == 1 and recent[0]["host"] == "b.com" and recent[0]["hits"] == 1
+    since, until = smart.period_bounds("1m", now=now)
+    assert since == now - 60 and until == now
+    assert smart.period_bounds("all") == (None, None)
+    assert smart.period_bounds("custom", from_ts=10.0, to_ts=20.0) == (10.0, 20.0)
+    smart.reset_site_hits(conn)
+    assert smart.frequent_sites(conn) == []

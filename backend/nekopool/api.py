@@ -221,15 +221,17 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/api/smart")
-    def smart_state():
+    def smart_state(sites_period: str = "all", from_ts: float | None = None, to_ts: float | None = None):
         conn = _smart_db()
         try:
             smart.ensure_targets(conn)
             svc = _smart_service()
+            since, until = smart.period_bounds(sites_period, from_ts=from_ts, to_ts=to_ts)
             return {
                 "service": svc.status() if svc else {},
                 "targets": smart.list_targets(conn),
-                "sites": smart.frequent_sites(conn, limit=30, min_hits=1),
+                "sites": smart.frequent_sites(conn, limit=30, min_hits=1, since=since, until=until),
+                "sites_period": sites_period,
                 "threshold": control.settings().get("auto_site_threshold"),
                 "routes": [{"suffix": s, "port": p, "target": t} for s, p, t in smart.routes(conn)],
                 "health": _member_health(),
@@ -319,10 +321,14 @@ def create_app() -> FastAPI:
             conn.close()
 
     @app.get("/api/smart/sites")
-    def smart_sites(limit: int = 50, min_hits: int = 1):
+    def smart_sites(limit: int = 50, min_hits: int = 1, period: str = "all",
+                    from_ts: float | None = None, to_ts: float | None = None):
         conn = _smart_db()
         try:
-            return {"sites": smart.frequent_sites(conn, limit=limit, min_hits=min_hits),
+            since, until = smart.period_bounds(period, from_ts=from_ts, to_ts=to_ts)
+            return {"sites": smart.frequent_sites(conn, limit=limit, min_hits=min_hits,
+                                                  since=since, until=until),
+                    "period": period, "since": since, "until": until,
                     "threshold": control.settings().get("auto_site_threshold")}
         finally:
             conn.close()

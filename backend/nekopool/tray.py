@@ -877,7 +877,19 @@ class SettingsWindow(Gtk.Window):
         add.pack_start(b_add_t, False, False, 0)
         box.pack_start(add, False, False, 0)
 
-        box.pack_start(Gtk.Label(label="Частые сайты (из трафика через умный порт):"), False, False, 0)
+        sites_head = Gtk.Box(spacing=6)
+        sites_head.pack_start(Gtk.Label(label="Частые сайты (из трафика через умный порт):"), False, False, 0)
+        sites_head.pack_start(Gtk.Label(label="период:"), False, False, 0)
+        self.combo_sites_period = Gtk.ComboBoxText()
+        for key, lab in (("all", "вся история"), ("10s", "10 сек"), ("1m", "минута"),
+                         ("5m", "5 мин"), ("15m", "15 мин"), ("45m", "45 мин"),
+                         ("3h", "3 часа"), ("12h", "12 ч"), ("24h", "24 ч"),
+                         ("7d", "неделя"), ("30d", "месяц")):
+            self.combo_sites_period.append(key, lab)
+        self.combo_sites_period.set_active_id("all")
+        self.combo_sites_period.connect("changed", self._on_sites_period)
+        sites_head.pack_start(self.combo_sites_period, False, False, 0)
+        box.pack_start(sites_head, False, False, 0)
         sw2 = Gtk.ScrolledWindow()
         sw2.set_min_content_height(100)
         self.sites_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -1226,6 +1238,13 @@ class SettingsWindow(Gtk.Window):
                 self.sites_box.pack_start(Gtk.Label(label="пока пусто — трафик через умный порт ещё не шёл"), False, False, 0)
             self.sites_box.show_all()
 
+    def _on_sites_period(self, combo):
+        pid = combo.get_active_id() or "all"
+        if pid == getattr(self.app, "sites_period", "all"):
+            return
+        self.app.sites_period = pid
+        self.app.refresh_now()
+
     def _update_settings_fields(self):
         st = self.app.state or {}
         settings = st.get("settings") or {}
@@ -1515,6 +1534,7 @@ class TrayApp:
         self.stats_version = 0
         self.stats_ts = 0.0
         self.period = None
+        self.sites_period = "all"
         self.lang = "ru"
         self.last_error = None
         self.window = SettingsWindow(self)
@@ -1677,7 +1697,7 @@ class TrayApp:
         try:
             out["state"] = self.client.get("/api/control/state")
             out["status"] = self.client.get("/api/status")
-            out["smart"] = self.client.get("/api/smart")
+            out["smart"] = self.client.get("/api/smart", sites_period=getattr(self, "sites_period", "all"))
             try:
                 out["current"] = self.client.get("/api/current-nodes")
             except ApiError:

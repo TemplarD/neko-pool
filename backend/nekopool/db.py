@@ -190,6 +190,12 @@ CREATE TABLE IF NOT EXISTS site_hits(
   first_ts REAL,
   last_ts REAL
 );
+CREATE TABLE IF NOT EXISTS site_hit_log(
+  ts REAL NOT NULL,
+  host TEXT NOT NULL,
+  hits INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_site_hit_log_ts ON site_hit_log(ts);
 CREATE TABLE IF NOT EXISTS member_nodes(
   member TEXT NOT NULL,
   node TEXT NOT NULL,
@@ -208,7 +214,7 @@ MIGRATIONS = [
 ]
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def connect(path: str | Path) -> sqlite3.Connection:

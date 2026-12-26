@@ -318,6 +318,7 @@ const ctlMsg = t => { const el = $('#ctl-msg'); if (el) el.textContent = t; };
 let ctlBusy = false;
 /* поля, которые пользователь менял, но ещё не сохранял: авто-refresh их не трогает */
 const ctlDirty = new Set();
+let smartSitesPeriod = 'all', smartSitesFrom = '', smartSitesTo = '';
 document.addEventListener('input', e => {
   if (e.target && e.target.id && e.target.closest && e.target.closest('#tab-control')) ctlDirty.add(e.target.id);
 });
@@ -421,9 +422,25 @@ loaders.control = async () => {
     }, 'настройки сохранены'));
     $('#ctl-bypass-save').addEventListener('click', () => ctlAct(
       put('/api/control/settings', {smart_bypass: $('#ctl-bypass').value.trim()}), 'исключения сохранены'));
+    $('#ctl-sites-period').addEventListener('change', () => {
+      smartSitesPeriod = $('#ctl-sites-period').value;
+      $('#ctl-sites-range').style.display = smartSitesPeriod === 'custom' ? '' : 'none';
+      if (smartSitesPeriod !== 'custom') loaders.control();
+    });
+    $('#ctl-sites-apply').addEventListener('click', () => {
+      smartSitesFrom = $('#ctl-sites-from').value;
+      smartSitesTo = $('#ctl-sites-to').value;
+      if (!smartSitesFrom && !smartSitesTo) { ctlMsg('укажите начало/конец периода'); return; }
+      loaders.control();
+    });
   }
   try {
-    const [st, sm] = await Promise.all([api('/api/control/state'), api('/api/smart')]);
+    const sParams = new URLSearchParams({sites_period: smartSitesPeriod});
+    if (smartSitesPeriod === 'custom') {
+      if (smartSitesFrom) sParams.set('from_ts', Math.floor(new Date(smartSitesFrom).getTime() / 1000));
+      if (smartSitesTo) sParams.set('to_ts', Math.floor(new Date(smartSitesTo).getTime() / 1000));
+    }
+    const [st, sm] = await Promise.all([api('/api/control/state'), api('/api/smart?' + sParams.toString())]);
     const pool = st.pool || {}, settings = st.settings || {}, svc = st.service || {};
     $('#ctl-head').textContent = `сервис: ${svc.state || '?'} · front :${pool.front_port} · подписок: ${(st.subscriptions || []).filter(s => s.enabled).length}/${(st.subscriptions || []).length}` + (st.pool_applied === false ? ' · ⚠ не применено' : '');
     const subs = st.subscriptions || [];
@@ -449,6 +466,8 @@ loaders.control = async () => {
       ? `фронт ${ss.front_running ? 'работает' : 'не запущен'}${ss.front_bound ? ', порт слушается' : ''}${ss.front_error ? ' — ' + ss.front_error : ''} · соед ${sst.connections || 0} (smart ${sst.smart || 0}, чемпион ${sst.champion || 0}${sst.direct ? ', напрямую ' + sst.direct : ''}) · активно ${trf.active != null ? trf.active : (sst.active || 0)} · ${Math.round(trBytes / 1024)} КБ`
       : 'выключен';
     if (!ctlDirty.has('ctl-bypass') && document.activeElement !== $('#ctl-bypass')) $('#ctl-bypass').value = sm.bypass || '';
+    if (document.activeElement !== $('#ctl-sites-period')) $('#ctl-sites-period').value = smartSitesPeriod;
+    $('#ctl-sites-range').style.display = smartSitesPeriod === 'custom' ? '' : 'none';
     const health = sm.health || {};
     const mcls = m => (health[m] ? 'ok' : 'bad');
     $('#ctl-targets tbody').innerHTML = (sm.targets || []).map(t => {

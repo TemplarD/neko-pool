@@ -498,19 +498,61 @@ class HitCounter:
                ON CONFLICT(host) DO UPDATE SET hits = hits + excluded.hits,
                  last_ts = excluded.last_ts""",
             [(h, n, now, now) for h, n in counts.items()])
+        conn.executemany(
+            "INSERT INTO site_hit_log(ts, host, hits) VALUES(?,?,?)",
+            [(now, h, n) for h, n in counts.items()])
+        # чистка лога старше 30 дней (раз в час, по первому вызову после часа)
+        if now - getattr(self, "_last_prune", 0.0) > 3600:
+            conn.execute("DELETE FROM site_hit_log WHERE ts < ?", (now - 30 * 86400,))
+            self._last_prune = now
         conn.commit()
         return len(counts)
 
 
-def frequent_sites(conn, limit: int = 50, min_hits: int = 1) -> list[dict]:
+def frequent_sites(conn, limit: int = 50, min_hits: int = 1,
+                   since: float | None = None, until: float | None = None) -> list[dict]:
+    """Частые сайты. Без since/until — вся история (site_hits); иначе — из site_hit_log за период."""
+    if since is None and until is None:
+        rows = conn.execute(
+            "SELECT host, hits, first_ts, last_ts FROM site_hits WHERE hits>=? ORDER BY hits DESC LIMIT ?",
+            (int(min_hits), int(limit))).fetchall()
+        return [dict(r) for r in rows]
+    cond = ["ts >= ?"]
+    params: list = [float(since) if since is not None else 0.0]
+    if until is not None:
+        cond.append("ts <= ?")
+        params.append(float(until))
+    params += [int(min_hits), int(limit)]
     rows = conn.execute(
-        "SELECT host, hits, first_ts, last_ts FROM site_hits WHERE hits>=? ORDER BY hits DESC LIMIT ?",
-        (int(min_hits), int(limit))).fetchall()
+        "SELECT host, SUM(hits) AS hits, MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM site_hit_log "
+        f"WHERE {' AND '.join(cond)} GROUP BY host HAVING SUM(hits) >= ? "
+        "ORDER BY hits DESC LIMIT ?", params).fetchall()
     return [dict(r) for r in rows]
+
+
+PERIOD_SECONDS = {
+    "10s": 10, "1m": 60, "5m": 300, "15m": 900, "45m": 2700,
+    "3h": 10800, "12h": 43200, "24h": 86400, "7d": 604800, "30d": 2592000,
+}
+
+
+def period_bounds(period: str | None, now: float | None = None,
+                  from_ts: float | None = None, to_ts: float | None = None):
+    """Период для фильтра статистики → (since, until); (None, None) = вся история."""
+    now = time.time() if now is None else now
+    if period in (None, "", "all"):
+        return None, None
+    if period == "custom":
+        return from_ts, (to_ts if to_ts is not None else now)
+    sec = PERIOD_SECONDS.get(period)
+    if sec is None:
+        return None, None
+    return now - sec, now
 
 
 def reset_site_hits(conn) -> None:
     conn.execute("DELETE FROM site_hits")
+    conn.execute("DELETE FROM site_hit_log")
     conn.commit()
 
 
