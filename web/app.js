@@ -319,6 +319,13 @@ let ctlBusy = false;
 /* поля, которые пользователь менял, но ещё не сохранял: авто-refresh их не трогает */
 const ctlDirty = new Set();
 let smartSitesPeriod = 'all', smartSitesFrom = '', smartSitesTo = '';
+let smartBypassList = [];
+const splitBypass = s => (s || '').split(/[\s,;]+/).map(x => x.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '')).filter(Boolean);
+const joinBypass = arr => arr.join(', ');
+const uniqBypass = arr => [...new Set(arr)];
+const saveBypass = list => ctlAct(
+  () => api('/api/control/settings', {method: 'PUT', body: JSON.stringify({smart_bypass: joinBypass(uniqBypass(list))})}),
+  'исключения сохранены');
 document.addEventListener('input', e => {
   if (e.target && e.target.id && e.target.closest && e.target.closest('#tab-control')) ctlDirty.add(e.target.id);
 });
@@ -356,6 +363,10 @@ function ctlBind() {
   $$('#ctl-targets button[data-tdel]').forEach(b => b.addEventListener('click', () => ctlAct(
     () => api(`/api/smart/targets/${encodeURIComponent(b.dataset.tdel)}`, {method: 'DELETE'}),
     `цель ${b.dataset.tdel} удалена`)));
+  $$('#ctl-bypass-chips button[data-bypassdel]').forEach(b => b.addEventListener('click', () => {
+    const i = parseInt(b.dataset.bypassdel, 10);
+    saveBypass(smartBypassList.filter((_, k) => k !== i));
+  }));
   $$('#ctl-sites button[data-siteadd]').forEach(b => b.addEventListener('click', () => {
     const host = b.dataset.siteadd;
     ctlAct(() => api('/api/smart/targets', {method: 'POST',
@@ -420,8 +431,27 @@ loaders.control = async () => {
       })});
       applyDomLang(newLang);
     }, 'настройки сохранены'));
-    $('#ctl-bypass-save').addEventListener('click', () => ctlAct(
-      put('/api/control/settings', {smart_bypass: $('#ctl-bypass').value.trim()}), 'исключения сохранены'));
+    const addBypassFromInput = async () => {
+      const add = splitBypass($('#ctl-bypass').value);
+      if (!add.length) { ctlMsg('введите исключение(я)'); return; }
+      $('#ctl-bypass').value = '';
+      await saveBypass([...smartBypassList, ...add]);
+    };
+    $('#ctl-bypass-save').addEventListener('click', addBypassFromInput);
+    $('#ctl-bypass').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addBypassFromInput(); } });
+    $('#ctl-bypass-edit').addEventListener('click', () => {
+      const panel = $('#ctl-bypass-panel');
+      if (panel.style.display === 'none') {
+        $('#ctl-bypass-text').value = smartBypassList.join('\n');
+        panel.style.display = '';
+      } else { panel.style.display = 'none'; }
+    });
+    $('#ctl-bypass-cancel').addEventListener('click', () => { $('#ctl-bypass-panel').style.display = 'none'; });
+    $('#ctl-bypass-apply').addEventListener('click', async () => {
+      const list = splitBypass($('#ctl-bypass-text').value);
+      $('#ctl-bypass-panel').style.display = 'none';
+      await saveBypass(list);
+    });
     $('#ctl-sites-period').addEventListener('change', () => {
       smartSitesPeriod = $('#ctl-sites-period').value;
       $('#ctl-sites-range').style.display = smartSitesPeriod === 'custom' ? '' : 'none';
@@ -465,7 +495,10 @@ loaders.control = async () => {
     $('#ctl-smart-state').textContent = ss.enabled
       ? `фронт ${ss.front_running ? 'работает' : 'не запущен'}${ss.front_bound ? ', порт слушается' : ''}${ss.front_error ? ' — ' + ss.front_error : ''} · соед ${sst.connections || 0} (smart ${sst.smart || 0}, чемпион ${sst.champion || 0}${sst.direct ? ', напрямую ' + sst.direct : ''}) · активно ${trf.active != null ? trf.active : (sst.active || 0)} · ${Math.round(trBytes / 1024)} КБ`
       : 'выключен';
-    if (!ctlDirty.has('ctl-bypass') && document.activeElement !== $('#ctl-bypass')) $('#ctl-bypass').value = sm.bypass || '';
+    smartBypassList = splitBypass(sm.bypass);
+    $('#ctl-bypass-chips').innerHTML = smartBypassList.map((x, i) =>
+      `<span class="chip">${esc(x)} <button data-bypassdel="${i}" title="убрать">✕</button></span>`).join('')
+      || '<span class="hint">исключений нет</span>';
     if (document.activeElement !== $('#ctl-sites-period')) $('#ctl-sites-period').value = smartSitesPeriod;
     $('#ctl-sites-range').style.display = smartSitesPeriod === 'custom' ? '' : 'none';
     const health = sm.health || {};

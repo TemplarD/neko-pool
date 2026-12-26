@@ -155,8 +155,15 @@
     <div id="ctl-sites" class="card"></div>
 
     <div class="filters">
-      <label>Исключения (напрямую, через запятую): <input id="ctl-bypass" size="70" placeholder="*.vk.com, vk.com, *.rutube.ru"></label>
-      <button id="ctl-bypass-save">Сохранить</button>
+      <label>Исключения (напрямую): <input id="ctl-bypass" size="46" placeholder="*.vk.com, vk.com, *.rutube.ru"></label>
+      <button id="ctl-bypass-save">Добавить</button>
+      <button id="ctl-bypass-edit" title="открыть список для ручного редактирования">Список…</button>
+    </div>
+    <div id="ctl-bypass-chips" class="chips"></div>
+    <div id="ctl-bypass-panel" class="filters" style="display:none">
+      <textarea id="ctl-bypass-text" rows="4" cols="50" placeholder="по одному в строке или через запятую"></textarea>
+      <button id="ctl-bypass-apply">Применить</button>
+      <button id="ctl-bypass-cancel">Отмена</button>
     </div>
 
     <h2>Настройки</h2>

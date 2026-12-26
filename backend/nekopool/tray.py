@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -84,6 +85,16 @@ def apply_lang_tree(root, lang) -> None:
                 walk(ch)
 
     walk(root)
+
+
+def parse_bypass(value: str) -> list[str]:
+    """Строка исключений (через запятую/точку с запятой/переносы) → уникальный список хостов."""
+    out: list[str] = []
+    for tok in (value or "").replace("\n", ",").replace(";", ",").replace(" ", ",").split(","):
+        t = re.sub(r"^https?://", "", tok.strip()).split("/")[0].strip().lower()
+        if t and t not in out:
+            out.append(t)
+    return out
 
 
 class Sparkline(Gtk.DrawingArea):
@@ -847,15 +858,30 @@ class SettingsWindow(Gtk.Window):
         box.pack_start(self.lbl_smart_state, False, False, 0)
 
         byp = Gtk.Box(spacing=6)
-        byp.pack_start(Gtk.Label(label="Исключения (напрямую, через запятую):"), False, False, 0)
+        byp.pack_start(Gtk.Label(label="Исключения (напрямую):"), False, False, 0)
         self.ent_bypass = Gtk.Entry()
         self.ent_bypass.set_placeholder_text("*.vk.com, vk.com, *.rutube.ru, …")
+        self.ent_bypass.set_width_chars(24)
         self.ent_bypass.set_hexpand(True)
+        self.ent_bypass.connect("activate", self._on_add_bypass)
         byp.pack_start(self.ent_bypass, True, True, 0)
-        b_byp = Gtk.Button(label="Сохранить")
-        b_byp.connect("clicked", self._on_save_bypass)
+        b_byp = Gtk.Button(label="Добавить")
+        b_byp.connect("clicked", self._on_add_bypass)
         byp.pack_start(b_byp, False, False, 0)
+        b_byp_list = Gtk.Button(label="Список…")
+        b_byp_list.set_tooltip_text("открыть список для ручного редактирования")
+        b_byp_list.connect("clicked", self._on_edit_bypass)
+        byp.pack_start(b_byp_list, False, False, 0)
         box.pack_start(byp, False, False, 0)
+
+        sw_bp = Gtk.ScrolledWindow()
+        sw_bp.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        sw_bp.set_min_content_height(36)
+        self.bypass_box = Gtk.Box(spacing=6)
+        sw_bp.add(self.bypass_box)
+        box.pack_start(sw_bp, False, False, 0)
+        self._bypass_list: list[str] = []
+        self._bypass_sig = None
 
         box.pack_start(Gtk.Label(label="Цели (сервисы из pool.json + свои сайты):"), False, False, 0)
         sw = Gtk.ScrolledWindow()
@@ -1157,8 +1183,11 @@ class SettingsWindow(Gtk.Window):
                 f"активных: {traffic.get('active', stats.get('active', 0))} · {tr_bytes / 1024:.0f} КБ")
         else:
             self.lbl_smart_state.set_text("smart-выбор выключен")
-        if not self.ent_bypass.has_focus():
-            self.ent_bypass.set_text(str(smart.get("bypass") or ""))
+        bp = str(smart.get("bypass") or "")
+        if bp != self._bypass_sig:
+            self._bypass_sig = bp
+            self._bypass_list = parse_bypass(bp)
+            self._render_bypass_chips(self._bypass_list)
 
         targets = smart.get("targets") or []
         health = smart.get("health") or {}
@@ -1393,12 +1422,76 @@ class SettingsWindow(Gtk.Window):
         self._bg(lambda: self.app.client.put("/api/control/settings", {"smart_port": port}),
                  f"порт smart-фронта: {port}")
 
-    def _on_save_bypass(self, *_):
-        val = self.ent_bypass.get_text().strip()
+    def _on_add_bypass(self, *_):
+        add = parse_bypass(self.ent_bypass.get_text())
+        if not add:
+            return
+        cur = list(self._bypass_list)
+        for x in add:
+            if x not in cur:
+                cur.append(x)
+        self.ent_bypass.set_text("")
+        self._save_bypass(cur)
+
+    def _save_bypass(self, items: list[str]):
+        val = ", ".join(items)
+        self._bypass_sig = val
+        self._bypass_list = list(items)
+        self._render_bypass_chips(self._bypass_list)
 
         def do():
             self.app.client.put("/api/control/settings", {"smart_bypass": val})
         self._bg(do, "исключения сохранены")
+
+    def _render_bypass_chips(self, items: list[str]):
+        for ch in self.bypass_box.get_children():
+            self.bypass_box.remove(ch)
+        if not items:
+            lbl = Gtk.Label(label="исключений нет")
+            lbl.set_xalign(0)
+            self.bypass_box.pack_start(lbl, False, False, 0)
+        for it in items:
+            fr = Gtk.Frame()
+            hb = Gtk.Box(spacing=2)
+            lbl = Gtk.Label(label=it)
+            hb.pack_start(lbl, False, False, 0)
+            bx = Gtk.Button(label="✕")
+            bx.set_relief(Gtk.ReliefStyle.NONE)
+            bx.set_tooltip_text(f"убрать {it}")
+            bx.connect("clicked", self._on_remove_bypass, it)
+            hb.pack_start(bx, False, False, 0)
+            fr.add(hb)
+            self.bypass_box.pack_start(fr, False, False, 0)
+        self.bypass_box.show_all()
+
+    def _on_remove_bypass(self, _b, item):
+        self._save_bypass([x for x in self._bypass_list if x != item])
+
+    def _on_edit_bypass(self, *_):
+        dlg = Gtk.Dialog(title="Исключения (напрямую)", transient_for=self, modal=True)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Применить", Gtk.ResponseType.OK)
+        dlg.set_default_size(420, 320)
+        area = dlg.get_content_area()
+        area.set_border_width(8)
+        note = Gtk.Label(label="По одному хосту в строке или через запятую. Шаблоны: *.vk.com, vk.com")
+        note.set_xalign(0)
+        note.set_line_wrap(True)
+        note.set_max_width_chars(50)
+        area.pack_start(note, False, False, 0)
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        tv = Gtk.TextView()
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        tv.get_buffer().set_text("\n".join(self._bypass_list))
+        sw.add(tv)
+        area.pack_start(sw, True, True, 0)
+        area.show_all()
+        resp = dlg.run()
+        buf = tv.get_buffer()
+        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK:
+            self._save_bypass(parse_bypass(text))
 
     def _on_pick(self, _b, target):
         self._note(f"подбираю лучшую ноду для {target}…")
