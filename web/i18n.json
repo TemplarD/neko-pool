@@ -209,6 +209,23 @@
     "конец периода": "period end",
     "убрать": "remove",
     "Запускать трей NekoPool автоматически при входе в систему.": "Start the NekoPool tray automatically at login.",
-    "За какой период считать частые сайты (по логу обращений через умный порт).": "Time window for frequent sites (based on the smart-port hit log)."
+    "За какой период считать частые сайты (по логу обращений через умный порт).": "Time window for frequent sites (based on the smart-port hit log).",
+    "Общая": "All",
+    "показать только эту группу": "show only this group",
+    "Цели…": "Targets…",
+    "Пробить": "Probe now",
+    "Найти локальные": "Find local",
+    "скан 127.0.0.1: llama.cpp / Ollama": "scan 127.0.0.1: llama.cpp / Ollama",
+    "цели настраиваются кнопкой «Цели…»": "targets are configured via the “Targets…” button",
+    "По одному в строке: «имя URL». URL — http:// или https://.": "One per line: “name URL”. URL must be http:// or https://.",
+    "Отмена": "Cancel",
+    "Применить": "Apply",
+    "Цели LLM-проб": "LLM probe targets",
+    "целей нет — нажмите «Цели…»": "no targets — press “Targets…”",
+    "найдено локальных LLM-серверов": "local LLM servers found",
+    "локальные LLM-серверы не найдены": "no local LLM servers found",
+    "LLM-пробы запущены — обновится через пару секунд": "LLM probes started — refreshes in a few seconds",
+    "поиск локальных LLM-серверов завершён": "local LLM server scan finished",
+    "цели LLM-проб сохранены": "LLM probe targets saved"
   }
 }

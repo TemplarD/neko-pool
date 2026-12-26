@@ -1,6 +1,6 @@
 :root {
   --bg: #14121a; --card: #1e1b26; --border: #322d3f;
-  --fg: #e8e4f0; --muted: #9a91ad; --accent: #b48ef7; --accent2: #f78eB4;
+  --fg: #e8e4f0; --muted: #9a91ad; --accent: #b48ef7; --accent2: #f78eB4; --sect: #3fa576;
   --ok: #7ddc8e; --bad: #f77; --warn: #f7c77d;
 }
 * { box-sizing: border-box; }
@@ -14,7 +14,10 @@ nav button.active { background: var(--accent); color: #14121a; border-color: var
 nav button:hover:not(.active) { border-color: var(--accent); color: var(--fg); }
 main { padding: 16px; max-width: 1200px; margin: 0 auto; }
 .tab { display: none; } .tab.active { display: block; }
-h2 { font-size: 15px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin: 22px 0 10px; }
+h2 { font-size: 15px; color: var(--sect); text-transform: uppercase; letter-spacing: .06em; margin: 22px 0 10px; font-weight: 700; }
+h3 { color: var(--sect); font-weight: 700; margin: 18px 0 8px; }
+textarea { background: var(--card); color: var(--fg); border: 1px solid var(--accent); border-radius: 8px; padding: 8px 10px; font: 13px/1.4 system-ui, sans-serif; }
+textarea:focus { outline: none; border-color: var(--sect); }
 .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
 .champion { border-color: var(--accent); }
 .champion b { color: var(--accent); font-size: 17px; }
