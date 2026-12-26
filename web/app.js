@@ -564,6 +564,16 @@ loaders.control = async () => {
           ${t.kind === 'site' ? `<button data-tdel="${esc(t.name)}">✕</button>` : ''}
         </td></tr>`;
     }).join('') || '<tr><td colspan="6" class="warn">целей нет</td></tr>';
+    const sitesInfo = $('#ctl-sites-info');
+    if (sitesInfo) {
+      const sl = (sm.sites || []).filter(s => s.first_ts);
+      if (smartSitesPeriod === 'all') {
+        const first = sl.length ? Math.min(...sl.map(s => s.first_ts)) : 0;
+        sitesInfo.textContent = first ? `накоплено с ${new Date(first * 1000).toLocaleDateString()}` : '';
+      } else {
+        sitesInfo.textContent = sl.length ? `всего за период: ${sl.reduce((a, s) => a + (s.hits || 0), 0)} обр.` : '';
+      }
+    }
     $('#ctl-sites').innerHTML = (sm.sites || []).slice(0, 24).map(s =>
       `<span style="display:inline-block;margin-right:12px">${esc(s.host)} <b>${s.hits}</b> <button data-siteadd="${esc(s.host)}">+ цель</button></span>`
     ).join('') || '<span class="hint">пусто</span>';

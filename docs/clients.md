@@ -11,7 +11,9 @@ member'а подходит любой бинарник, понимающий т�
 |---|---|---|---|
 | **HiddifyCli** (sing-box fork) | `HiddifyCli srun -c cfg -D dir` | ✓ | проверено, `/opt/hiddify/HiddifyCli` (Linux), входит в Hiddify Debian/AppImage |
 | **sing-box** (SagerNet) | `sing-box run -c cfg -D dir` | ✓ | есть сборки под Windows (в т.ч. `legacy-windows-7`), macOS, Linux, Android |
-| **Mihomo** (Clash.Meta) | `mihomo -f cfg -d dir` | ✓ | понимает Clash YAML; наш формат — sing-box JSON, поэтому нужен sing-box-совместимый конфиг |
+| **Mihomo** (Clash.Meta) | `mihomo -f cfg -d dir` | ✓ | понимает Clash YAML; наш формат — sing-box JSON, поэтому нужен sing-box-совместимый конфиг; Clash API проверен живьём (ниже) |
+| **meow-rs** (Rust-реализация mihomo) | свой REST, совместим с Clash | ✓ | те же эндпоинты `/proxies`, `/proxies/{name}/delay`, `PUT /proxies/{name}` (по документации проекта) |
+| **clash-rs** | `clash-rs` | частично | REST API совместим с Clash по документации; не проверялся живьём |
 | Xray-core (v2rayN и др.) | `xray run -c cfg` | — (gRPC API) | напрямую не поддержан: другой формат и нет Clash API |
 
 Выбор ядра — настройка `hiddify_bin` (путь к бинарнику). Супервизор определяет команду
@@ -57,3 +59,23 @@ NekoPool умеет брать подписки двумя способами: �
 - sing-box 1.14.11 (legacy-windows-7) — в Windows-установщике NekoPool.
 - Формат конфигов member'ов совместим с sing-box 1.11+ (`route.rules` с `action: sniff`,
   `experimental.clash_api`).
+- **Mihomo (Clash.Meta) v1.19.36 linux-amd64** — проверено живьём (Ubuntu 24.04):
+  `GET /version`, `GET /proxies` (Selector `proxy` с `now`), `GET /proxies/{node}/delay?url=…&timeout=…`
+  → `{"delay": N}`, `PUT /proxies/proxy {"name": …}` → 204 и переключение `now`,
+  mixed-port SOCKS5 проксирует. Это ровно те вызовы, которые делает NekoPool
+  (умный выбор, скан нод, переключение селектора) — mihomo подходит как ядро member'а.
+- sing-box: `selector`- outbound управляется только через Clash API, delay-эндпоинт
+  возвращает 200/`{"delay"}`, 503 (fail), 504 (timeout) — семантика совпадает с ours.
+
+## Своё ядро: что нужно NekoPool
+
+Любое ядро, у которого есть:
+
+1. **mixed-inbound** (SOCKS5+HTTP на одном порту) — сюда фронт пула направляет трафик;
+2. **Clash API** (`external_controller`): `GET /proxies`, `GET /proxies/{node}/delay`,
+   `PUT /proxies/{selector}` для переключения ноды;
+3. outbound-группа-селектор с именем `proxy` (или согласуйте имя с настройками пулa).
+
+Конфиг такого ядра кладётся в `~/.local/share/proxy-pool/members/<name>.json`
+(sing-box JSON) или запускается внешним супервизором — NekoPool читает порты
+(mixed + clash_api) из конфига member'а и работает с ядром только через Clash API.
