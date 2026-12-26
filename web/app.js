@@ -425,7 +425,7 @@ loaders.control = async () => {
   try {
     const [st, sm] = await Promise.all([api('/api/control/state'), api('/api/smart')]);
     const pool = st.pool || {}, settings = st.settings || {}, svc = st.service || {};
-    $('#ctl-head').textContent = `сервис: ${svc.state || '?'} · front :${pool.front_port} · подписок: ${(st.subscriptions || []).filter(s => s.enabled).length}/${(st.subscriptions || []).length}`;
+    $('#ctl-head').textContent = `сервис: ${svc.state || '?'} · front :${pool.front_port} · подписок: ${(st.subscriptions || []).filter(s => s.enabled).length}/${(st.subscriptions || []).length}` + (st.pool_applied === false ? ' · ⚠ не применено' : '');
     const subs = st.subscriptions || [];
     $('#ctl-subs').innerHTML = subs.map(s => `
       <div style="display:flex;align-items:center;gap:8px;padding:2px 0">

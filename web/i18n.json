@@ -187,6 +187,9 @@
     "примените изменения": "apply changes",
     "Порт выхода (front):": "Exit port (front):",
     "Исключения (напрямую, через запятую):": "Bypass (direct, comma-separated):",
-    "исключения сохранены": "bypass saved"
+    "исключения сохранены": "bypass saved",
+    "не в пуле": "not in pool",
+    "есть неприменённые изменения — нажмите «Применить»": "unapplied changes — press “Apply”",
+    "не применено": "not applied"
   }
 }

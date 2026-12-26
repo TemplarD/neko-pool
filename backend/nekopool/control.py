@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -567,6 +568,38 @@ def _systemctl(*args, timeout: float = 25.0):
 def pool_service_state(unit: str = "proxy-pool") -> str:
     code, out, _ = _systemctl("is-active", unit, timeout=8)
     return out or ("unknown" if code else "inactive")
+
+
+def pool_applied(unit: str = "proxy-pool") -> bool | None:
+    """Применены ли правки pool.json (mtime <= старт юнита proxy-pool).
+
+    False — pool.json менялся ПОСЛЕ старта сервиса (нужно «Применить»).
+    None — сервис не активен/недоступен (Windows, супервизор) — баннер не нужен.
+    """
+    if os.name == "nt":
+        return None
+    try:
+        state = pool_service_state(unit)
+        if state != "active":
+            return None
+        code, out, _ = _systemctl("show", unit, "-p", "ExecMainStartTimestampMonotonic",
+                                  "--value", timeout=5)
+        if code != 0 or not out or out == "0":
+            return None
+        mono_us = int(out.strip())
+        try:
+            with open("/proc/uptime", encoding="ascii") as f:
+                uptime = float(f.read().split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+        start_epoch = time.time() - (uptime - mono_us / 1e6)
+        try:
+            mtime = (config.POOL_DATA_DIR / "pool.json").stat().st_mtime
+        except OSError:
+            return None
+        return mtime <= start_epoch + 2.0
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
 
 
 def pool_service(action: str, unit: str = "proxy-pool") -> dict:

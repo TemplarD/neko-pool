@@ -19,7 +19,7 @@ from pathlib import Path
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 from . import config  # noqa: E402
 from .client import ApiError, Client  # noqa: E402
@@ -28,6 +28,24 @@ from .uiutil import tray_badge  # noqa: E402
 
 APP_ID = "neko-pool"
 APP_NAME = "NekoPool"
+
+
+def zebra(idx: int, widget) -> "Gtk.Widget":
+    """Обернуть строку списка в EventBox с лёгким фоном для нечётных строк."""
+    eb = Gtk.EventBox()
+    eb.set_visible_window(True)
+    if idx % 2 == 1:
+        eb.override_background_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(1, 1, 1, 0.05))
+    eb.add(widget)
+    return eb
+
+
+def zebra_box(box) -> None:
+    """Переупаковать детей Gtk.Box: нечётные строки получают лёгкий фон."""
+    kids = list(box.get_children())
+    for i, ch in enumerate(kids):
+        box.remove(ch)
+        box.pack_start(zebra(i, ch), False, False, 0)
 
 
 def apply_lang_tree(root, lang) -> None:
@@ -131,8 +149,41 @@ class PoolCanvas(Gtk.DrawingArea):
     def __init__(self, app):
         super().__init__()
         self.app = app
-        self.set_size_request(640, 300)
+        self.set_size_request(380, 190)
+        self.set_hexpand(True)
+        self.set_vexpand(True)
+        self._hits: list = []      # (x, y, w, h, tooltip) в логических координатах
+        self._geo = (0.0, 0.0, 1.0)  # (ox, oy, scale) — для перевода в device-координаты
+        self._tip = None
+        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.set_has_tooltip(True)
+        self.connect("motion-notify-event", self._on_motion)
+        self.connect("leave-notify-event", self._on_leave)
         self.connect("draw", self.on_draw)
+
+    def _on_motion(self, _w, ev):
+        try:
+            ox, oy, k = self._geo
+            lx = (ev.x - ox) / k
+            ly = (ev.y - oy) / k
+        except Exception:
+            return False
+        for (x, y, w, h, tip) in self._hits:
+            if x <= lx <= x + w and y <= ly <= y + h:
+                if self._tip != tip:
+                    self._tip = tip
+                    self.set_tooltip_text(tip)
+                return False
+        if self._tip is not None:
+            self._tip = None
+            self.set_tooltip_text(None)
+        return False
+
+    def _on_leave(self, *_a):
+        if self._tip is not None:
+            self._tip = None
+            self.set_tooltip_text(None)
+        return False
 
     @staticmethod
     def _flag_color(code: str):
@@ -160,15 +211,24 @@ class PoolCanvas(Gtk.DrawingArea):
 
     def on_draw(self, _w, cr):
         alloc = self.get_allocation()
-        W, H = max(alloc.width, 400), max(alloc.height, 180)
+        wdev, hdev = max(alloc.width, 120), max(alloc.height, 90)
         t = time.time()
-        # панель
-        self._round_rect(cr, 0.5, 0.5, W - 1, H - 1, 16)
+        self._hits = []
+        # панель — на всё окно (device-координаты)
+        self._round_rect(cr, 0.5, 0.5, wdev - 1, hdev - 1, 16)
         cr.set_source_rgba(0.095, 0.09, 0.16, 1.0)
         cr.fill_preserve()
         cr.set_source_rgba(0.32, 0.27, 0.5, 0.55)
         cr.set_line_width(1)
         cr.stroke()
+        # адаптивный масштаб: логический холст 640×300 вписывается в окно
+        k = max(0.30, min(min(wdev / 640.0, hdev / 300.0), 2.5))
+        ox, oy = (wdev - 640 * k) / 2, (hdev - 300 * k) / 2
+        self._geo = (ox, oy, k)
+        cr.save()
+        cr.translate(ox, oy)
+        cr.scale(k, k)
+        W, H = 640.0, 300.0
 
         st = self.app.state or {}
         status = self.app.status or {}
@@ -267,6 +327,8 @@ class PoolCanvas(Gtk.DrawingArea):
                 col = (0.45, 0.45, 0.5, 0.55)
             elif alive is False:
                 col = (0.85, 0.30, 0.35, 1)
+            elif alive is None:
+                col = (0.82, 0.68, 0.33, 1)  # жёлтый: проверок нет → в пуле не запущен
             else:
                 col = (0.36, 0.78, 0.58, 1)
             # пульс чемпиона
@@ -292,6 +354,12 @@ class PoolCanvas(Gtk.DrawingArea):
                 cr.set_source_rgba(0.93, 0.78, 0.35, 0.95)
                 cr.move_to(x - 22, y - 24)
                 cr.show_text("★ чемпион")
+            if enabled and alive is None:
+                cr.set_font_size(8.5)
+                cr.set_source_rgba(0.82, 0.68, 0.33, 0.95)
+                note = tr(getattr(self.app, "lang", "ru"), "не в пуле")
+                cr.move_to(x - len(note) * 4.6 / 2, y + 47)
+                cr.show_text(note)
 
             # ---- параметры текущей ноды для рабочих: чип-флаг + пинг, ниже адрес ----
             ci = (current or {}).get(name) or {}
@@ -339,23 +407,31 @@ class PoolCanvas(Gtk.DrawingArea):
                     cr.arc(px, py, 2.4, 0, 2 * math.pi)
                     cr.fill()
 
-        # ---- цели умного выбора (бейджи у member'ов) ----
+        # ---- цели умного выбора (бейджи у member'ов): имя + пинг, hover-подсказка ----
         targets = [tt for tt in (smart.get("targets") or []) if tt.get("assign_member")]
         by_member: dict[str, list] = {}
         for tt in targets:
-            by_member.setdefault(tt["assign_member"], []).append(tt["name"])
+            ams = tt.get("assign_ms")
+            label = str(tt["name"]) + (f" {ams} ms" if ams is not None else "")
+            hosts = tt.get("host_list") or []
+            tip = (f"{tt['name']}: {tt.get('assign_member')}:{tt.get('assign_node')}"
+                   + (f" ({ams} ms)" if ams is not None else "")
+                   + (f"\nURL: {tt.get('url')}" if tt.get("url") else "")
+                   + (f"\nhosts: {', '.join(hosts[:6])}" if hosts else ""))
+            by_member.setdefault(tt["assign_member"], []).append((label, tip))
         cr.set_font_size(9.5)
         for x, y, s in pts:
-            names = by_member.get(s.get("name")) or []
-            for i, tn in enumerate(names[:3]):
+            items = by_member.get(s.get("name")) or []
+            for i, (tn, tip) in enumerate(items[:3]):
                 tw = len(tn) * 5.6 + 12
-                tx, ty = x - tw / 2, y + 76 + i * 16
+                tx, ty = x - tw / 2, y + 78 + i * 16
                 self._round_rect(cr, tx, ty, tw, 13, 5)
                 cr.set_source_rgba(0.25, 0.55, 0.45, 0.75)
                 cr.fill()
                 cr.set_source_rgba(0.92, 0.97, 0.95, 1)
                 cr.move_to(tx + 6, ty + 10)
                 cr.show_text(tn)
+                self._hits.append((tx, ty, tw, 15, tip))
 
         # ---- интернет справа: линия от чемпиона + бегущие точки ----
         champ_pt = None
@@ -385,6 +461,7 @@ class PoolCanvas(Gtk.DrawingArea):
         cr.set_font_size(11.5)
         cr.move_to(W - 104, 70)
         cr.show_text("Интернет")
+        cr.restore()
 
 
 # ============================ Окно настроек ============================
@@ -413,6 +490,8 @@ class SettingsWindow(Gtk.Window):
         self.lbl_head = Gtk.Label(label="подключение к neko-pool…")
         self.lbl_head.set_xalign(0)
         self.lbl_head.set_use_markup(True)
+        self.lbl_head.set_line_wrap(True)
+        self.lbl_head.set_max_width_chars(60)
         head.pack_start(self.lbl_head, True, True, 0)
         btn_ref = Gtk.Button(label="Обновить")
         btn_ref.connect("clicked", lambda *_: self.app.refresh_now())
@@ -435,6 +514,7 @@ class SettingsWindow(Gtk.Window):
         apply_lang_tree(self, self.lang)
         self._anim_id = GLib.timeout_add(60, self._anim_tick)
         self.connect("destroy", self._on_win_destroy)
+        self.connect("size-allocate", self._on_size_allocate)
 
     def _on_win_destroy(self, *_a):
         try:
@@ -459,21 +539,30 @@ class SettingsWindow(Gtk.Window):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_border_width(8)
         self.canvas = PoolCanvas(self.app)
-        box.pack_start(self.canvas, False, False, 0)
+        box.pack_start(self.canvas, True, True, 0)
 
         self.lbl_svc = Gtk.Label(label="")
         self.lbl_svc.set_xalign(0)
         self.lbl_svc.set_line_wrap(True)
         box.pack_start(self.lbl_svc, False, False, 0)
 
+        self.lbl_applied = Gtk.Label(label="")
+        self.lbl_applied.set_xalign(0)
+        self.lbl_applied.set_use_markup(True)
+        self.lbl_applied.set_no_show_all(True)
+        box.pack_start(self.lbl_applied, False, False, 0)
+
         bar = Gtk.Box(spacing=8)
-        self.btn_apply = Gtk.Button(label="Применить изменения (перезапуск пула)")
+        self.btn_apply = Gtk.Button(label="Применить")
+        self.btn_apply.set_tooltip_text(self.t("Применить изменения (перезапуск пула)"))
         self.btn_apply.connect("clicked", self._on_apply)
         bar.pack_start(self.btn_apply, False, False, 0)
-        self.btn_start = Gtk.Button(label="Запустить пул")
+        self.btn_start = Gtk.Button(label="Запустить")
+        self.btn_start.set_tooltip_text(self.t("Запустить пул"))
         self.btn_start.connect("clicked", self._on_start)
         bar.pack_start(self.btn_start, False, False, 0)
-        self.btn_stop = Gtk.Button(label="Остановить пул")
+        self.btn_stop = Gtk.Button(label="Остановить")
+        self.btn_stop.set_tooltip_text(self.t("Остановить пул"))
         self.btn_stop.connect("clicked", self._on_stop)
         bar.pack_start(self.btn_stop, False, False, 0)
         box.pack_start(bar, False, False, 0)
@@ -597,6 +686,7 @@ class SettingsWindow(Gtk.Window):
                 w.pack_start(row, False, False, 0)
             if not mrows:
                 w.pack_start(self._dim("нет данных"), False, False, 0)
+            zebra_box(w)
             self._stats_section(self.t("Members") + " — " + self.t("история задержек по member'ам за период"), w)
 
         # --- матрица сервисов ---
@@ -622,6 +712,7 @@ class SettingsWindow(Gtk.Window):
                 w.pack_start(lbl, False, False, 0)
             if not svcs:
                 w.pack_start(self._dim("нет данных"), False, False, 0)
+            zebra_box(w)
             self._stats_section(self.t("Сервисы") + " — " + self.t("матрица сервисов (последняя проверка)"), w)
 
         # --- хроника ---
@@ -636,6 +727,7 @@ class SettingsWindow(Gtk.Window):
                 w.pack_start(lbl, False, False, 0)
             if not events:
                 w.pack_start(self._dim("пусто"), False, False, 0)
+            zebra_box(w)
             self._stats_section(self.t("Хроника событий") + " — " + self.t("последние события"), w)
 
         # --- LLM-пробы ---
@@ -653,6 +745,7 @@ class SettingsWindow(Gtk.Window):
                 w.pack_start(lbl, False, False, 0)
             if not tg:
                 w.pack_start(self._dim("пусто"), False, False, 0)
+            zebra_box(w)
             self._stats_section(self.t("LLM-пробы") + " — " + self.t("цели LLM-проб"), w)
 
         # --- скан ---
@@ -669,6 +762,7 @@ class SettingsWindow(Gtk.Window):
                 w.pack_start(lbl, False, False, 0)
             if not cov:
                 w.pack_start(self._dim("скан ещё не выполнялся"), False, False, 0)
+            zebra_box(w)
             self._stats_section(self.t("Скан нод") + " — " + self.t("покрытие сервисов по нодам"), w)
 
         self.stats_box.show_all()
@@ -697,14 +791,16 @@ class SettingsWindow(Gtk.Window):
         box.pack_start(sw, True, True, 0)
 
         add = Gtk.Frame(label="Добавить подписку")
-        grid = Gtk.Grid(column_spacing=6, row_spacing=6)
-        grid.set_border_width(8)
-        grid.attach(Gtk.Label(label="Имя (необязательно):"), 0, 0, 1, 1)
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        v.set_border_width(8)
+        r1 = Gtk.Box(spacing=6)
+        r1.pack_start(Gtk.Label(label="Имя (необязательно):"), False, False, 0)
         self.ent_name = Gtk.Entry()
         self.ent_name.set_placeholder_text("авто: имя файла / домен")
         self.ent_name.set_width_chars(18)
-        grid.attach(self.ent_name, 1, 0, 1, 1)
-        grid.attach(Gtk.Label(label="URL или путь (можно несколько строк):"), 0, 1, 1, 1)
+        r1.pack_start(self.ent_name, False, False, 0)
+        v.pack_start(r1, False, False, 0)
+        v.pack_start(Gtk.Label(label="URL или путь (можно несколько строк):"), False, False, 0)
         sw_src = Gtk.ScrolledWindow()
         sw_src.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         sw_src.set_min_content_height(56)
@@ -713,11 +809,12 @@ class SettingsWindow(Gtk.Window):
         self.ent_source.set_left_margin(4)
         self.ent_source.set_top_margin(2)
         sw_src.add(self.ent_source)
-        grid.attach(sw_src, 1, 1, 1, 1)
+        v.pack_start(sw_src, False, False, 0)
         btn_add = Gtk.Button(label="Добавить")
+        btn_add.set_halign(Gtk.Align.START)
         btn_add.connect("clicked", self._on_add_sub)
-        grid.attach(btn_add, 2, 1, 1, 1)
-        add.add(grid)
+        v.pack_start(btn_add, False, False, 0)
+        add.add(v)
         box.pack_start(add, False, False, 0)
 
         self.nb.append_page(box, Gtk.Label(label="Подписки"))
@@ -731,7 +828,10 @@ class SettingsWindow(Gtk.Window):
         self.sw_smart = Gtk.Switch()
         self.sw_smart.connect("state-set", self._on_smart_toggle)
         top.pack_start(self.sw_smart, False, False, 0)
-        top.pack_start(Gtk.Label(label="Умный выбор: лучшая подписка и нода под сервис/сайт"), False, False, 0)
+        lbl_smart_title = Gtk.Label(label="Умный выбор: лучшая подписка и нода под сервис/сайт")
+        lbl_smart_title.set_line_wrap(True)
+        lbl_smart_title.set_max_width_chars(30)
+        top.pack_start(lbl_smart_title, True, True, 0)
         top.pack_start(Gtk.Label(label="  порт:"), False, False, 0)
         self.spin_smart_port = Gtk.SpinButton()
         self.spin_smart_port.set_range(1024, 65535)
@@ -742,6 +842,8 @@ class SettingsWindow(Gtk.Window):
 
         self.lbl_smart_state = Gtk.Label(label="")
         self.lbl_smart_state.set_xalign(0)
+        self.lbl_smart_state.set_line_wrap(True)
+        self.lbl_smart_state.set_max_width_chars(60)
         box.pack_start(self.lbl_smart_state, False, False, 0)
 
         byp = Gtk.Box(spacing=6)
@@ -786,106 +888,156 @@ class SettingsWindow(Gtk.Window):
 
     # ---------------- вкладка Настройки ----------------
     def _build_tab_settings(self):
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_border_width(8)
+        box.set_valign(Gtk.Align.START)
+        sw.add(box)
 
+        def make_grid():
+            g = Gtk.Grid(column_spacing=8, row_spacing=6)
+            g.set_border_width(8)
+            g.set_valign(Gtk.Align.START)
+            return g
+
+        def mk_item(text_label, widget):
+            lbl = Gtk.Label(label=text_label) if text_label else None
+            if lbl is not None:
+                lbl.set_xalign(0)
+            return (lbl, widget)
+
+        # ---- Hiddify ----
         frame_h = Gtk.Frame(label="Hiddify")
-        g = Gtk.Grid(column_spacing=6, row_spacing=6, border_width=8)
-        g.attach(Gtk.Label(label="Путь к HiddifyCli / Hiddify:"), 0, 0, 1, 1)
+        vh = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.grid_h = make_grid()
         self.ent_hiddify = Gtk.Entry()
         self.ent_hiddify.set_placeholder_text("автопоиск: /opt/hiddify/HiddifyCli")
-        self.ent_hiddify.set_hexpand(True)
-        g.attach(self.ent_hiddify, 1, 0, 1, 1)
+        self.ent_hiddify.set_width_chars(42)
         b_find = Gtk.Button(label="Найти")
         b_find.connect("clicked", self._on_hiddify_find)
-        g.attach(b_find, 2, 0, 1, 1)
+        self._items_h = [mk_item("Путь к HiddifyCli / Hiddify:", self.ent_hiddify), (None, b_find)]
+        vh.pack_start(self.grid_h, False, False, 0)
         self.lbl_hiddify = Gtk.Label(label="")
         self.lbl_hiddify.set_xalign(0)
-        g.attach(self.lbl_hiddify, 0, 1, 3, 1)
-        frame_h.add(g)
+        self.lbl_hiddify.set_line_wrap(True)
+        self.lbl_hiddify.set_max_width_chars(60)
+        self.lbl_hiddify.set_margin_start(8)
+        vh.pack_start(self.lbl_hiddify, False, False, 0)
+        frame_h.add(vh)
         box.pack_start(frame_h, False, False, 0)
 
+        # ---- Параметры пула ----
         frame_p = Gtk.Frame(label="Параметры пула (pool.json)")
-        gp = Gtk.Grid(column_spacing=6, row_spacing=6, border_width=8)
-        gp.attach(Gtk.Label(label="Интервал проверки, с:"), 0, 0, 1, 1)
+        self.grid_p = make_grid()
         self.spin_check_int = Gtk.SpinButton()
         self.spin_check_int.set_range(5, 3600)
-        gp.attach(self.spin_check_int, 1, 0, 1, 1)
-        gp.attach(Gtk.Label(label="Таймаут проверки, с:"), 2, 0, 1, 1)
         self.spin_check_to = Gtk.SpinButton()
         self.spin_check_to.set_range(2, 120)
-        gp.attach(self.spin_check_to, 3, 0, 1, 1)
-        gp.attach(Gtk.Label(label="Check URL:"), 0, 1, 1, 1)
         self.ent_check_url = Gtk.Entry()
-        self.ent_check_url.set_hexpand(True)
-        gp.attach(self.ent_check_url, 1, 1, 3, 1)
-        gp.attach(Gtk.Label(label="Проверка сервисов, с:"), 0, 2, 1, 1)
+        self.ent_check_url.set_width_chars(34)
         self.spin_svc_int = Gtk.SpinButton()
         self.spin_svc_int.set_range(30, 86400)
-        gp.attach(self.spin_svc_int, 1, 2, 1, 1)
-        gp.attach(Gtk.Label(label="Порт выхода (front):"), 0, 3, 1, 1)
         self.spin_front = Gtk.SpinButton()
         self.spin_front.set_range(1024, 65535)
-        gp.attach(self.spin_front, 1, 3, 1, 1)
         b_save_pool = Gtk.Button(label="Сохранить параметры пула")
         b_save_pool.connect("clicked", self._on_save_pool)
-        gp.attach(b_save_pool, 2, 2, 2, 2)
-        frame_p.add(gp)
+        self._items_p = [
+            mk_item("Интервал проверки, с:", self.spin_check_int),
+            mk_item("Таймаут проверки, с:", self.spin_check_to),
+            mk_item("Check URL:", self.ent_check_url),
+            mk_item("Проверка сервисов, с:", self.spin_svc_int),
+            mk_item("Порт выхода (front):", self.spin_front),
+            (None, b_save_pool),
+        ]
+        frame_p.add(self.grid_p)
         box.pack_start(frame_p, False, False, 0)
 
+        # ---- Настройки приложения ----
         frame_a = Gtk.Frame(label="Настройки приложения")
-        ga = Gtk.Grid(column_spacing=6, row_spacing=6, border_width=8)
-        ga.attach(Gtk.Label(label="Умный: интервал, с:"), 0, 0, 1, 1)
+        self.grid_a = make_grid()
         self.spin_smart_int = Gtk.SpinButton()
         self.spin_smart_int.set_range(10, 86400)
-        ga.attach(self.spin_smart_int, 1, 0, 1, 1)
-        ga.attach(Gtk.Label(label="Топ-K кандидатов:"), 2, 0, 1, 1)
         self.spin_smart_topk = Gtk.SpinButton()
         self.spin_smart_topk.set_range(1, 50)
-        ga.attach(self.spin_smart_topk, 3, 0, 1, 1)
-        ga.attach(Gtk.Label(label="Порог «частого» сайта:"), 0, 1, 1, 1)
         self.spin_threshold = Gtk.SpinButton()
         self.spin_threshold.set_range(1, 100000)
-        ga.attach(self.spin_threshold, 1, 1, 1, 1)
-        ga.attach(Gtk.Label(label="Язык:"), 2, 1, 1, 1)
         self.combo_lang = Gtk.ComboBoxText()
         self.combo_lang.append_text("ru")
         self.combo_lang.append_text("en")
         self.combo_lang.connect("changed", self._on_lang_changed)
-        ga.attach(self.combo_lang, 3, 1, 1, 1)
         self.chk_notify = Gtk.CheckButton(label="Уведомления о событиях")
-        ga.attach(self.chk_notify, 0, 2, 2, 1)
         self.chk_autostart = Gtk.CheckButton(label="Автозапуск трея при входе")
-        ga.attach(self.chk_autostart, 2, 2, 2, 1)
         self.chk_supervisor = Gtk.CheckButton(label="Встроенный супервизор пула (без proxy-pool.service)")
-        ga.attach(self.chk_supervisor, 0, 3, 4, 1)
         lbl_blk = Gtk.Label(label="Показывать в «Статистике»:")
         lbl_blk.set_xalign(0)
-        ga.attach(lbl_blk, 0, 4, 1, 1)
-        blk_box = Gtk.Box(spacing=2)
         self.blk_checks = {}
         for key, lab in (("champion", "Чемпион"), ("counters", "Счётчики"), ("members", "Members"),
                          ("services", "Сервисы"), ("timeline", "Хроника событий"),
                          ("llm", "LLM-пробы"), ("scan", "Скан нод")):
-            cb = Gtk.CheckButton(label=lab)
-            self.blk_checks[key] = cb
-            blk_box.pack_start(cb, False, False, 0)
-        ga.attach(blk_box, 1, 4, 3, 1)
-        ga.attach(Gtk.Label(label="Период статистики, ч:"), 0, 5, 1, 1)
+            self.blk_checks[key] = Gtk.CheckButton(label=lab)
         self.spin_tray_period = Gtk.SpinButton()
         self.spin_tray_period.set_range(1, 720)
-        ga.attach(self.spin_tray_period, 1, 5, 1, 1)
-        ga.attach(Gtk.Label(label="Обновление статистики, с:"), 2, 5, 1, 1)
         self.spin_tray_refresh = Gtk.SpinButton()
         self.spin_tray_refresh.set_range(2, 600)
-        ga.attach(self.spin_tray_refresh, 3, 5, 1, 1)
         b_save_app = Gtk.Button(label="Сохранить настройки")
         b_save_app.connect("clicked", self._on_save_app)
-        ga.attach(b_save_app, 2, 6, 2, 1)
-        frame_a.add(ga)
+        self._items_a = [
+            mk_item("Умный: интервал, с:", self.spin_smart_int),
+            mk_item("Топ-K кандидатов:", self.spin_smart_topk),
+            mk_item("Порог «частого» сайта:", self.spin_threshold),
+            mk_item("Язык:", self.combo_lang),
+            (None, self.chk_notify),
+            (None, self.chk_autostart),
+            (None, self.chk_supervisor),
+            (None, lbl_blk),
+        ] + [(None, cb) for cb in self.blk_checks.values()] + [
+            mk_item("Период статистики, ч:", self.spin_tray_period),
+            mk_item("Обновление статистики, с:", self.spin_tray_refresh),
+            (None, b_save_app),
+        ]
+        frame_a.add(self.grid_a)
         box.pack_start(frame_a, False, False, 0)
 
-        self.nb.append_page(box, Gtk.Label(label="Настройки"))
+        self._set_cols = 0
+        self._relayout_scheduled = False
+        self._relayout_settings(980)
+        self.nb.append_page(sw, Gtk.Label(label="Настройки"))
+
+    def _relayout_settings(self, width: int):
+        """Адаптивная вёрстка настроек: 3/2 колонки на широком окне, 1 столбец — на узком."""
+        cols = 3 if width >= 980 else (2 if width >= 640 else 1)
+        self._layout_settings(cols)
+
+    def _layout_settings(self, cols: int):
+        if cols == getattr(self, "_set_cols", None):
+            return
+        self._set_cols = cols
+        for grid, items in ((self.grid_h, self._items_h), (self.grid_p, self._items_p),
+                            (self.grid_a, self._items_a)):
+            for ch in grid.get_children():
+                grid.remove(ch)
+            for idx, (lbl, w) in enumerate(items):
+                r, c = divmod(idx, cols)
+                if lbl is not None:
+                    grid.attach(lbl, c * 2, r, 1, 1)
+                    grid.attach(w, c * 2 + 1, r, 1, 1)
+                else:
+                    grid.attach(w, c * 2, r, 2, 1)
+            grid.show_all()
+            grid.queue_resize()
+
+    def _on_size_allocate(self, _w, alloc):
+        """Не перекладываем грид прямо в size-allocate (аллокация уже идёт) — через idle."""
+        cols = 3 if alloc.width >= 980 else (2 if alloc.width >= 640 else 1)
+        if cols != getattr(self, "_set_cols", None) and not getattr(self, "_relayout_scheduled", False):
+            self._relayout_scheduled = True
+            GLib.idle_add(self._relayout_idle, cols)
+
+    def _relayout_idle(self, cols):
+        self._relayout_scheduled = False
+        self._layout_settings(cols)
+        return False
 
     # ---------------- обновление вида ----------------
     def update_view(self):
@@ -905,6 +1057,14 @@ class SettingsWindow(Gtk.Window):
                 f"сервис: {svc} · front-порт: {port} · подписок: "
                 f"{sum(1 for s in (st.get('subscriptions') or []) if s.get('enabled'))}/"
                 f"{len(st.get('subscriptions') or [])}")
+            if st.get("pool_applied") is False:
+                self.lbl_applied.set_markup(
+                    "<span foreground='#f7c77d'>⚠ "
+                    + GLib.markup_escape_text(self.t("есть неприменённые изменения — нажмите «Применить»"))
+                    + "</span>")
+                self.lbl_applied.show()
+            else:
+                self.lbl_applied.hide()
 
         self._update_subs()
         self._update_smart()
@@ -923,22 +1083,30 @@ class SettingsWindow(Gtk.Window):
                 self.subs_box.remove(ch)
             self._loading = True
             try:
-                for s in subs:
+                for i, s in enumerate(subs):
                     row = Gtk.Box(spacing=6)
                     chk = Gtk.CheckButton()
                     chk.set_active(bool(s.get("enabled")))
                     chk.connect("toggled", self._on_sub_toggled, s.get("name"))
                     row.pack_start(chk, False, False, 0)
-                    lbl = Gtk.Label()
-                    lbl.set_markup(f"<b>{GLib.markup_escape_text(str(s.get('name')))}</b>  "
-                                   f"нод: {s.get('nodes')}  ·  mixed {s.get('mixed_port')} / clash {s.get('clash_port')}\n"
-                                   f"<small>{GLib.markup_escape_text(str(s.get('source') or '—'))}</small>")
-                    lbl.set_xalign(0)
-                    row.pack_start(lbl, True, True, 0)
+                    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                    top = Gtk.Label()
+                    top.set_markup(f"<b>{GLib.markup_escape_text(str(s.get('name')))}</b>  "
+                                   f"нод: {s.get('nodes')}  ·  mixed {s.get('mixed_port')} / clash {s.get('clash_port')}")
+                    top.set_xalign(0)
+                    src = Gtk.Label()
+                    src.set_markup(f"<small>{GLib.markup_escape_text(str(s.get('source') or '—'))}</small>")
+                    src.set_xalign(0)
+                    src.set_ellipsize(Pango.EllipsizeMode.END)
+                    src.set_max_width_chars(40)
+                    src.set_tooltip_text(str(s.get("source") or ""))
+                    col.pack_start(top, False, False, 0)
+                    col.pack_start(src, False, False, 0)
+                    row.pack_start(col, True, True, 0)
                     bdel = Gtk.Button(label="Удалить")
                     bdel.connect("clicked", self._on_del_sub, s.get("name"))
                     row.pack_start(bdel, False, False, 0)
-                    self.subs_box.pack_start(row, False, False, 0)
+                    self.subs_box.pack_start(zebra(i, row), False, False, 0)
                 self.subs_box.show_all()
             finally:
                 self._loading = False
@@ -990,7 +1158,7 @@ class SettingsWindow(Gtk.Window):
             self._sig_targets = sig
             for ch in self.targets_box.get_children():
                 self.targets_box.remove(ch)
-            for t in targets:
+            for i, t in enumerate(targets):
                 row = Gtk.Box(spacing=6)
 
                 def mcol(m):
@@ -1017,6 +1185,10 @@ class SettingsWindow(Gtk.Window):
                                f"<small>({GLib.markup_escape_text(str(t.get('kind') or ''))})</small>  "
                                f"лучшая: {best_txt}{as_txt}")
                 lbl.set_xalign(0)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl.set_max_width_chars(44)
+                if t.get("url"):
+                    lbl.set_tooltip_text(str(t.get("url")))
                 row.pack_start(lbl, True, True, 0)
                 bp = Gtk.Button(label="Подобрать")
                 bp.connect("clicked", self._on_pick, t.get("name"))
@@ -1029,7 +1201,7 @@ class SettingsWindow(Gtk.Window):
                     bd = Gtk.Button(label="✕")
                     bd.connect("clicked", self._on_del_target, t.get("name"))
                     row.pack_start(bd, False, False, 0)
-                self.targets_box.pack_start(row, False, False, 0)
+                self.targets_box.pack_start(zebra(i, row), False, False, 0)
             self.targets_box.show_all()
 
         sites = smart.get("sites") or []
@@ -1038,17 +1210,18 @@ class SettingsWindow(Gtk.Window):
             self._sig_sites = sigs
             for ch in self.sites_box.get_children():
                 self.sites_box.remove(ch)
-            for s in sites[:20]:
+            for i, s in enumerate(sites[:20]):
                 row = Gtk.Box(spacing=6)
                 lbl = Gtk.Label()
                 lbl.set_markup(f"{GLib.markup_escape_text(str(s.get('host')))} — "
                                f"<b>{s.get('hits')}</b> обр.")
                 lbl.set_xalign(0)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
                 row.pack_start(lbl, True, True, 0)
                 ba = Gtk.Button(label="+ цель")
                 ba.connect("clicked", self._on_site_to_target, s.get("host"))
                 row.pack_start(ba, False, False, 0)
-                self.sites_box.pack_start(row, False, False, 0)
+                self.sites_box.pack_start(zebra(i, row), False, False, 0)
             if not sites:
                 self.sites_box.pack_start(Gtk.Label(label="пока пусто — трафик через умный порт ещё не шёл"), False, False, 0)
             self.sites_box.show_all()

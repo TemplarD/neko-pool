@@ -49,8 +49,10 @@ thead th { user-select: none; }
 thead th:hover { color: var(--fg); }
 th[data-dir="asc"]::after { content: " ▲"; font-size: 9px; opacity: .75; }
 th[data-dir="desc"]::after { content: " ▼"; font-size: 9px; opacity: .75; }
-tbody tr:hover td { background: #262033; }
-tbody tr:nth-child(even) td { background: rgba(255,255,255,.015); }
+tbody tr:hover td { background: #2a2438; }
+tbody tr:nth-child(even) td { background: rgba(255,255,255,.045); }
+.zebra > :nth-child(even) { background: rgba(255,255,255,.05); }
+.zebra > * { padding: 3px 6px; border-radius: 6px; }
 .tablewrap { max-height: 65vh; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
 .tablewrap table { border: none; }
 .tablewrap thead th { position: sticky; top: 0; z-index: 2; }

@@ -88,6 +88,9 @@ def create_app() -> FastAPI:
             snap["supervisor"] = dict(getattr(sup, "state", {}), alive=sup.is_alive())
             if sup.is_alive():
                 snap["service"]["state"] = "active"
+            snap["pool_applied"] = None
+        else:
+            snap["pool_applied"] = control.pool_applied()
         return snap
 
     @app.put("/api/control/settings")
