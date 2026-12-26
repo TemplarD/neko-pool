@@ -34,7 +34,16 @@
   <section id="tab-llm" class="tab">
     <div class="filters">
       <button id="llm-run">Пробить сейчас</button>
-      <span class="hint">цели: ~/.local/share/neko-pool/probes.json (опционально) · интервал NEKOPOOL_PROBE_INTERVAL</span>
+      <span class="hint">цели настраиваются ниже (probes.json) · интервал NEKOPOOL_PROBE_INTERVAL</span>
+    </div>
+    <h2>Цели проб <span class="hint">(локальные llama.cpp / Ollama, провайдеры, любые HTTP-адреса)</span></h2>
+    <div class="tablewrap"><table id="llm-targets"><thead><tr><th>Имя</th><th>Тип</th><th>URL</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="filters">
+      <input id="llm-t-name" placeholder="имя цели" size="16">
+      <input id="llm-t-url" placeholder="http://127.0.0.1:8801/health" size="44">
+      <button id="llm-t-add">Добавить</button>
+      <button id="llm-t-detect" title="Найти локальные llama.cpp / Ollama на 127.0.0.1">Найти локальные</button>
+      <button id="llm-t-defaults" title="Вернуть стандартный набор целей">По умолчанию</button>
     </div>
     <h2>Цели (24ч)</h2>
     <div id="llm-cards" class="grid"></div>

@@ -292,11 +292,43 @@ loaders.llm = async () => {
       <td>${fmtTime(t.ts)}</td><td title="${esc(t.url || '')}">${esc(t.error || t.url || '')}</td></tr>`).join('')
       || '<tr><td colspan="7" class="warn">пусто</td></tr>';
     makeSortable($('#llm-table'));
+    const conf = d.configured || [];
+    $('#llm-targets tbody').innerHTML = conf.map(t => `<tr>
+      <td>${esc(t.name)}</td><td>${esc(t.kind || '')}</td>
+      <td title="${esc(t.url || '')}">${esc(t.url || '')}</td>
+      <td><button data-ptdel="${esc(t.name)}" title="убрать цель">✕</button></td></tr>`).join('')
+      || '<tr><td colspan="4" class="hint">целей нет — добавьте адрес ниже</td></tr>';
+    $$('#llm-targets button[data-ptdel]').forEach(b => b.addEventListener('click', async () => {
+      try { await api('/api/probes/targets/' + encodeURIComponent(b.dataset.ptdel), {method: 'DELETE'}); loaders.llm(); }
+      catch (e) { alert('ошибка: ' + e.message); }
+    }));
   } catch (e) { /* тихо */ }
 };
 $('#llm-run').addEventListener('click', async () => {
   try { await api('/api/probes/run', { method: 'POST' }); } catch (e) { /* тихо */ }
   loaders.llm();
+});
+$('#llm-t-add').addEventListener('click', async () => {
+  const name = $('#llm-t-name').value.trim(), url = $('#llm-t-url').value.trim();
+  if (!name || !url) { alert('укажите имя и URL'); return; }
+  try {
+    await api('/api/probes/targets', {method: 'POST', body: JSON.stringify({name, url})});
+    $('#llm-t-name').value = ''; $('#llm-t-url').value = '';
+    loaders.llm();
+  } catch (e) { alert('ошибка: ' + e.message); }
+});
+$('#llm-t-url').addEventListener('keydown', e => { if (e.key === 'Enter') $('#llm-t-add').click(); });
+$('#llm-t-detect').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/probes/detect-local?add=true', {method: 'POST'});
+    if (!r.found || !r.found.length) alert('локальные LLM-серверы не найдены');
+    loaders.llm();
+  } catch (e) { alert('ошибка: ' + e.message); }
+});
+$('#llm-t-defaults').addEventListener('click', async () => {
+  if (!confirm('Вернуть стандартный список целей?')) return;
+  try { await api('/api/probes/targets/reset', {method: 'POST'}); loaders.llm(); }
+  catch (e) { alert('ошибка: ' + e.message); }
 });
 setInterval(() => { if (currentTab === 'llm') loaders.llm(); }, 5000);
 

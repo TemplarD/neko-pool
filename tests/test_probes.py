@@ -5,7 +5,7 @@ import threading
 import pytest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from nekopool import config, db
+from nekopool import config, db, probes
 from nekopool.probes import ProbeRunner, probe_target
 
 
@@ -74,3 +74,46 @@ def test_targets_default_and_override(tmp_path, monkeypatch):
         json.dumps([{"name": "mine", "kind": "custom", "url": "http://127.0.0.1:9/"}]), encoding="utf-8")
     t = config.probe_targets()
     assert len(t) == 1 and t[0]["name"] == "mine"
+
+
+def test_targets_seed_file_created(tmp_path, monkeypatch):
+    """При первом обращении без probes.json — файл создаётся из дефолтов (миграция без потерь)."""
+    monkeypatch.setattr(config, "APP_DATA_DIR", tmp_path)
+    t = config.probe_targets()
+    assert (tmp_path / "probes.json").is_file()
+    seeded = probes.load_targets_file(tmp_path / "probes.json")
+    assert [x["name"] for x in seeded] == [x["name"] for x in t]
+
+
+def test_normalize_target():
+    t = probes.normalize_target("  my ", "http://127.0.0.1:8801/health")
+    assert t == {"name": "my", "url": "http://127.0.0.1:8801/health", "kind": "hermes-local"}
+    t2 = probes.normalize_target("openrouter", "https://openrouter.ai/api/v1/models")
+    assert t2["kind"] == "llm-provider"
+    with pytest.raises(ValueError):
+        probes.normalize_target("", "http://127.0.0.1:1/health")
+    with pytest.raises(ValueError):
+        probes.normalize_target("x", "ftp://example.com/x")
+    with pytest.raises(ValueError):
+        probes.normalize_target("x", "not a url")
+
+
+def test_targets_file_roundtrip(tmp_path):
+    p = tmp_path / "probes.json"
+    assert probes.load_targets_file(p) == []
+    items = [{"name": "a", "kind": "hermes-local", "url": "http://127.0.0.1:1/health"}]
+    probes.save_targets_file(p, items)
+    assert probes.load_targets_file(p) == items
+    p.write_text("not json", encoding="utf-8")
+    assert probes.load_targets_file(p) == []
+
+
+def test_detect_local_finds_server(srv):
+    found = probes.detect_local(ports=[srv], timeout=1.0)
+    assert found and found[0]["name"] == f"llama-{srv}"
+    assert found[0]["url"] == f"http://127.0.0.1:{srv}/health"
+    assert found[0]["kind"] == "hermes-local"
+
+
+def test_detect_local_none():
+    assert probes.detect_local(ports=[1], timeout=0.2) == []

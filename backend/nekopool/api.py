@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config, control, db, smart
+from . import probes as probes_mod
 from .control import ControlError
 
 
@@ -165,7 +166,7 @@ def create_app() -> FastAPI:
     def _safe(fn, *args, **kwargs):
         try:
             return fn(*args, **kwargs)
-        except (ControlError, smart.SmartError) as e:
+        except (ControlError, smart.SmartError, ValueError) as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
 
     def _smart_db():
@@ -520,7 +521,7 @@ def create_app() -> FastAPI:
         series: dict[str, list] = {}
         for r in hist:
             series.setdefault(r["name"], []).append([r["ts"], r["ok"], r["ms"]])
-        return {"targets": latest, "series": series}
+        return {"targets": latest, "series": series, "configured": _probe_targets()}
 
     @app.post("/api/probes/run")
     def probes_run():
@@ -530,6 +531,94 @@ def create_app() -> FastAPI:
             return {"ok": False, "error": "пробер не запущен"}
         results = runner.run_once()
         return {"ok": True, "probed": len(results)}
+
+    def _probe_targets() -> list[dict]:
+        runner = getattr(app.state, "probe_runner", None)
+        t = getattr(runner, "targets", None) if runner is not None else None
+        if t is not None:
+            return [dict(x) for x in t]
+        return list(config.probe_targets())
+
+    def _set_probe_targets(targets: list[dict]) -> None:
+        probes_mod.save_targets_file(config.probes_file(), targets)
+        runner = getattr(app.state, "probe_runner", None)
+        if runner is not None:
+            runner.targets = [dict(x) for x in targets]
+
+    @app.get("/api/probes/targets")
+    def probes_targets():
+        return {"targets": _probe_targets(), "file": str(config.probes_file())}
+
+    @app.post("/api/probes/targets")
+    def probes_targets_add(payload: dict = Body(...)):
+        def do():
+            t = probes_mod.normalize_target(payload.get("name", ""), payload.get("url", ""),
+                                        payload.get("kind", ""))
+            cur = _probe_targets()
+            if any(x.get("name") == t["name"] for x in cur):
+                raise ControlError(f"цель «{t['name']}» уже есть")
+            cur.append(t)
+            _set_probe_targets(cur)
+            return {"ok": True, "targets": cur}
+        return _safe(do)
+
+    @app.put("/api/probes/targets")
+    def probes_targets_put(payload: dict = Body(...)):
+        def do():
+            items = payload.get("targets")
+            if not isinstance(items, list):
+                raise ControlError("нужен список targets")
+            out, seen = [], set()
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                t = probes_mod.normalize_target(it.get("name", ""), it.get("url", ""), it.get("kind", ""))
+                if t["name"] in seen:
+                    continue
+                seen.add(t["name"])
+                out.append(t)
+            _set_probe_targets(out)
+            return {"ok": True, "targets": out}
+        return _safe(do)
+
+    @app.delete("/api/probes/targets/{name}")
+    def probes_targets_del(name: str):
+        def do():
+            cur = _probe_targets()
+            new = [x for x in cur if x.get("name") != name]
+            if len(new) == len(cur):
+                raise ControlError("цель не найдена")
+            _set_probe_targets(new)
+            return {"ok": True, "targets": new}
+        return _safe(do)
+
+    @app.post("/api/probes/targets/reset")
+    def probes_targets_reset():
+        def do():
+            seed = [dict(t) for t in probes_mod.DEFAULT_TARGETS]
+            _set_probe_targets(seed)
+            return {"ok": True, "targets": seed}
+        return _safe(do)
+
+    @app.post("/api/probes/detect-local")
+    def probes_detect_local(add: bool = False):
+        def do():
+            found = probes_mod.detect_local()
+            added = 0
+            if add and found:
+                cur = _probe_targets()
+                have_u = {x.get("url") for x in cur}
+                have_n = {x.get("name") for x in cur}
+                for f in found:
+                    if f["url"] in have_u or f["name"] in have_n:
+                        continue
+                    cur.append(f)
+                    have_u.add(f["url"]); have_n.add(f["name"])
+                    added += 1
+                if added:
+                    _set_probe_targets(cur)
+            return {"ok": True, "found": found, "added": added, "targets": _probe_targets()}
+        return _safe(do)
 
     @app.get("/api/params")
     def params():

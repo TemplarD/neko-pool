@@ -5,11 +5,15 @@
 """
 from __future__ import annotations
 
+import json
+import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 #: цели по умолчанию — без личных данных: localhost-порты и публичные API
 DEFAULT_TARGETS: list[dict] = [
@@ -92,3 +96,76 @@ class ProbeRunner:
 
     def stop(self) -> None:
         self._stop.set()
+
+
+#: Порты, где обычно слушают локальные LLM-серверы (llama.cpp, Ollama и пр.)
+DETECT_PORTS: list[int] = [8800, 8801, 8802, 8803, 8804, 8805, 8806, 8807, 8808, 8809, 8810,
+                           11434, 8000, 8080]
+DETECT_PATHS = (("/health", "llama"), ("/api/tags", "ollama"), ("/v1/models", "llm"))
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def guess_kind(url: str) -> str:
+    """Тип цели по хосту: локальный сервер (hermes-local) или внешний провайдер (llm-provider)."""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return "hermes-local" if host in _LOCAL_HOSTS else "llm-provider"
+
+
+def normalize_target(name: str, url: str, kind: str = "") -> dict:
+    """Проверить и нормализовать цель пробы. ValueError — с текстом для UI."""
+    name = (name or "").strip()
+    url = (url or "").strip()
+    if not name:
+        raise ValueError("нужно имя цели")
+    if not re.match(r"^https?://[^\s]+$", url):
+        raise ValueError("URL должен начинаться с http:// или https://")
+    return {"name": name[:48], "url": url[:400],
+            "kind": (kind or "").strip()[:24] or guess_kind(url)}
+
+
+def load_targets_file(path) -> list[dict]:
+    """Прочитать probes.json (список целей); [] если файла нет/битый."""
+    p = Path(path)
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    out = []
+    for t in data:
+        if isinstance(t, dict) and t.get("url") and t.get("name"):
+            out.append({"name": str(t["name"])[:48], "url": str(t["url"])[:400],
+                        "kind": str(t.get("kind") or "")[:24]})
+    return out
+
+
+def save_targets_file(path, targets: list[dict]) -> None:
+    """Атомарно записать probes.json."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(list(targets), ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+def detect_local(ports: list[int] | None = None, timeout: float = 0.5) -> list[dict]:
+    """Найти локальные LLM-сервисы: /health (llama.cpp), /api/tags (Ollama), /v1/models."""
+    ports = DETECT_PORTS if ports is None else list(ports)
+
+    def check(port: int):
+        for path, tag in DETECT_PATHS:
+            url = f"http://127.0.0.1:{port}{path}"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "neko-pool probe-detect"})
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    if 200 <= resp.status < 300:
+                        return {"name": f"{tag}-{port}", "url": url, "kind": "hermes-local"}
+            except Exception:  # noqa: BLE001 — просто пробуем следующий путь
+                continue
+        return None
+
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(ports)))) as ex:
+        return [r for r in ex.map(check, ports) if r]

@@ -89,14 +89,17 @@ def settings_file() -> Path:
 
 
 def probe_targets() -> list[dict]:
-    """Цели проб: probes.json пользователя, иначе дефолтные из probes.DEFAULT_TARGETS."""
-    from .probes import DEFAULT_TARGETS
+    """Цели проб: probes.json пользователя (создаётся из дефолтов при первом обращении)."""
+    from .probes import DEFAULT_TARGETS, load_targets_file, save_targets_file
     p = probes_file()
-    if p.is_file():
+    if not p.is_file():
+        seed = [dict(t) for t in DEFAULT_TARGETS]
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, list) and data:
-                return [t for t in data if isinstance(t, dict) and t.get("url")]
-        except ValueError:
+            save_targets_file(p, seed)
+        except OSError:
             pass
+        return seed
+    loaded = load_targets_file(p)
+    if loaded:
+        return loaded
     return list(DEFAULT_TARGETS)
