@@ -190,6 +190,25 @@
     "исключения сохранены": "bypass saved",
     "не в пуле": "not in pool",
     "есть неприменённые изменения — нажмите «Применить»": "unapplied changes — press “Apply”",
-    "не применено": "not applied"
+    "не применено": "not applied",
+    "Путь к бинарю HiddifyCli (Linux) или sing-box.exe (Windows), которым пул проверяет ноды и сервисы. Пусто — автопоиск.": "Path to the HiddifyCli (Linux) or sing-box.exe (Windows) binary that the pool uses to probe nodes and services. Empty — auto-detect.",
+    "Как часто пул опрашивает member'ов (Clash API) и обновляет задержки нод, секунды.": "How often the pool polls members (Clash API) and refreshes node delays, seconds.",
+    "Таймаут одной проверки ноды/сервиса, секунды.": "Timeout of a single node/service probe, seconds.",
+    "URL проверки доступности через ноду (ожидается HTTP 204).": "URL used to check connectivity through a node (HTTP 204 expected).",
+    "Как часто проверяются сервисы (YouTube, Telegram, …) по каждой ноде, секунды.": "How often services (YouTube, Telegram, …) are probed per node, seconds.",
+    "Главный порт выхода пула — на него направляют приложения (по умолчанию 12335). После смены нажмите «Применить».": "Main pool output port — point your apps at it (default 12335). Press “Apply” after changing.",
+    "Интервал автоматического подбора лучшей ноды для целей умного выбора, секунды.": "Interval of automatic best-node picking for smart selection targets, seconds.",
+    "Сколько лучших кандидатов проверяется при подборе ноды для цели.": "How many top candidates are probed when picking a node for a target.",
+    "Минимум обращений к сайту, чтобы он считался «частым» и предлагался как цель.": "Minimum hits for a site to count as “frequent” and be suggested as a target.",
+    "Язык интерфейса NekoPool (трей и веб-панель).": "NekoPool UI language (tray and web panel).",
+    "Показывать уведомления о событиях пула (смена чемпиона, падения сервисов и т.п.).": "Show notifications about pool events (champion switch, service failures, etc.).",
+    "Трей сам запускает и держит proxy-pool-manager, если служба proxy-pool.service не используется.": "The tray starts and supervises proxy-pool-manager itself when proxy-pool.service is not used.",
+    "За какой период считать «Частые сайты». «календарь…» — произвольный диапазон.": "Time window for “Frequent sites”. “calendar…” — a custom range.",
+    "Хосты, которые идут напрямую, минуя пул и умный выбор. Шаблоны: *.vk.com, vk.com.": "Hosts that go direct, bypassing the pool and smart selection. Patterns: *.vk.com, vk.com.",
+    "начало периода": "period start",
+    "конец периода": "period end",
+    "убрать": "remove",
+    "Запускать трей NekoPool автоматически при входе в систему.": "Start the NekoPool tray automatically at login.",
+    "За какой период считать частые сайты (по логу обращений через умный порт).": "Time window for frequent sites (based on the smart-port hit log)."
   }
 }

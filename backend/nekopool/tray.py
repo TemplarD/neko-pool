@@ -1040,6 +1040,24 @@ class SettingsWindow(Gtk.Window):
         self._set_cols = 0
         self._relayout_scheduled = False
         self._relayout_settings(980)
+        for w, tip in (
+            (self.ent_hiddify, "Путь к бинарю HiddifyCli (Linux) или sing-box.exe (Windows), которым пул проверяет ноды и сервисы. Пусто — автопоиск."),
+            (self.spin_check_int, "Как часто пул опрашивает member'ов (Clash API) и обновляет задержки нод, секунды."),
+            (self.spin_check_to, "Таймаут одной проверки ноды/сервиса, секунды."),
+            (self.ent_check_url, "URL проверки доступности через ноду (ожидается HTTP 204)."),
+            (self.spin_svc_int, "Как часто проверяются сервисы (YouTube, Telegram, …) по каждой ноде, секунды."),
+            (self.spin_front, "Главный порт выхода пула — на него направляют приложения (по умолчанию 12335). После смены нажмите «Применить»."),
+            (self.spin_smart_int, "Интервал автоматического подбора лучшей ноды для целей умного выбора, секунды."),
+            (self.spin_smart_topk, "Сколько лучших кандидатов проверяется при подборе ноды для цели."),
+            (self.spin_threshold, "Минимум обращений к сайту, чтобы он считался «частым» и предлагался как цель."),
+            (self.combo_lang, "Язык интерфейса NekoPool (трей и веб-панель)."),
+            (self.chk_notify, "Показывать уведомления о событиях пула (смена чемпиона, падения сервисов и т.п.)."),
+            (self.chk_autostart, "Запускать трей NekoPool автоматически при входе в систему."),
+            (self.chk_supervisor, "Трей сам запускает и держит proxy-pool-manager, если служба proxy-pool.service не используется."),
+        ):
+            w.set_tooltip_text(self.t(tip))
+        self.combo_sites_period.set_tooltip_text(self.t(
+            "За какой период считать частые сайты (по логу обращений через умный порт)."))
         self.nb.append_page(sw, Gtk.Label(label="Настройки"))
 
     def _relayout_settings(self, width: int):

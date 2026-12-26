@@ -112,7 +112,7 @@
 
     <h2>Порт выхода (front)</h2>
     <div class="filters">
-      <label>Порт: <input id="ctl-front-port" type="number" min="1024" max="65535" style="width:90px"></label>
+      <label>Порт: <input id="ctl-front-port" type="number" min="1024" max="65535" style="width:90px" title="Главный порт выхода пула — на него направляют приложения (по умолчанию 12335). После смены нажмите «Применить»."></label>
       <button id="ctl-front-set">Сохранить порт</button>
     </div>
 
@@ -132,7 +132,7 @@
     </div>
     <h3>Частые сайты <span class="hint">(трафик через умный порт)</span></h3>
     <div class="filters">
-      <label>Период: <select id="ctl-sites-period">
+      <label>Период: <select id="ctl-sites-period" title="За какой период считать «Частые сайты». «календарь…» — произвольный диапазон.">
         <option value="all">вся история</option>
         <option value="10s">10 сек</option>
         <option value="1m">минута</option>
@@ -155,7 +155,7 @@
     <div id="ctl-sites" class="card"></div>
 
     <div class="filters">
-      <label>Исключения (напрямую): <input id="ctl-bypass" size="46" placeholder="*.vk.com, vk.com, *.rutube.ru"></label>
+      <label>Исключения (напрямую): <input id="ctl-bypass" size="46" placeholder="*.vk.com, vk.com, *.rutube.ru" title="Хосты, которые идут напрямую, минуя пул и умный выбор. Шаблоны: *.vk.com, vk.com."></label>
       <button id="ctl-bypass-save">Добавить</button>
       <button id="ctl-bypass-edit" title="открыть список для ручного редактирования">Список…</button>
     </div>
@@ -168,22 +168,22 @@
 
     <h2>Настройки</h2>
     <div class="filters">
-      <label>Путь к HiddifyCli / ядру: <input id="ctl-hiddify" size="42" placeholder="/opt/hiddify/HiddifyCli или sing-box.exe"></label>
+      <label>Путь к HiddifyCli / ядру: <input id="ctl-hiddify" size="42" placeholder="/opt/hiddify/HiddifyCli или sing-box.exe" title="Путь к бинарю HiddifyCli (Linux) или sing-box.exe (Windows), которым пул проверяет ноды и сервисы. Пусто — автопоиск."></label>
       <button id="ctl-hiddify-find">Найти</button>
     </div>
     <div class="filters">
-      <label>Интервал проверки, с: <input id="ctl-check-int" type="number" min="5" max="3600" style="width:70px"></label>
-      <label>Таймаут, с: <input id="ctl-check-to" type="number" min="2" max="120" style="width:60px"></label>
-      <label>Check URL: <input id="ctl-check-url" size="30"></label>
-      <label>Сервисы, с: <input id="ctl-svc-int" type="number" min="30" max="86400" style="width:80px"></label>
+      <label>Интервал проверки, с: <input id="ctl-check-int" type="number" min="5" max="3600" style="width:70px" title="Как часто пул опрашивает member'ов (Clash API) и обновляет задержки нод, секунды."></label>
+      <label>Таймаут, с: <input id="ctl-check-to" type="number" min="2" max="120" style="width:60px" title="Таймаут одной проверки ноды/сервиса, секунды."></label>
+      <label>Check URL: <input id="ctl-check-url" size="30" title="URL проверки доступности через ноду (ожидается HTTP 204)."></label>
+      <label>Сервисы, с: <input id="ctl-svc-int" type="number" min="30" max="86400" style="width:80px" title="Как часто проверяются сервисы (YouTube, Telegram, …) по каждой ноде, секунды."></label>
     </div>
     <div class="filters">
-      <label>Умный: интервал, с <input id="ctl-smart-int" type="number" min="10" max="86400" style="width:70px"></label>
-      <label>топ-K <input id="ctl-smart-topk" type="number" min="1" max="50" style="width:50px"></label>
-      <label>порог сайта <input id="ctl-threshold" type="number" min="1" max="100000" style="width:70px"></label>
-      <label>язык <select id="ctl-lang"><option>ru</option><option>en</option></select></label>
-      <label><input type="checkbox" id="ctl-notify"> уведомления</label>
-      <label><input type="checkbox" id="ctl-supervisor"> встроенный супервизор пула (без proxy-pool.service)</label>
+      <label>Умный: интервал, с <input id="ctl-smart-int" type="number" min="10" max="86400" style="width:70px" title="Интервал автоматического подбора лучшей ноды для целей умного выбора, секунды."></label>
+      <label>топ-K <input id="ctl-smart-topk" type="number" min="1" max="50" style="width:50px" title="Сколько лучших кандидатов проверяется при подборе ноды для цели."></label>
+      <label>порог сайта <input id="ctl-threshold" type="number" min="1" max="100000" style="width:70px" title="Минимум обращений к сайту, чтобы он считался «частым» и предлагался как цель."></label>
+      <label>язык <select id="ctl-lang" title="Язык интерфейса NekoPool (трей и веб-панель)."><option>ru</option><option>en</option></select></label>
+      <label><input type="checkbox" id="ctl-notify" title="Показывать уведомления о событиях пула (смена чемпиона, падения сервисов и т.п.)."> уведомления</label>
+      <label><input type="checkbox" id="ctl-supervisor" title="Трей сам запускает и держит proxy-pool-manager, если служба proxy-pool.service не используется."> встроенный супервизор пула (без proxy-pool.service)</label>
       <button id="ctl-save">Сохранить настройки</button>
     </div>
     <pre id="ctl-msg" class="card"></pre>

@@ -35,6 +35,11 @@ function applyDomLang(lang) {
     const tv = dict[src];
     if (tv !== undefined) el.setAttribute('placeholder', tv);
   });
+  document.querySelectorAll('[title]').forEach(el => {
+    const src = el._i18nSrcTitle !== undefined ? el._i18nSrcTitle : (el._i18nSrcTitle = el.getAttribute('title'));
+    const tv = dict[src];
+    if (tv !== undefined) el.setAttribute('title', tv);
+  });
   document.documentElement.lang = LANG;
 }
 async function initI18n() {
