@@ -657,7 +657,7 @@ class SettingsWindow(Gtk.Window):
                 age = max(0, int(time.time() - float(champ.get("ts") or 0)))
                 lbl = Gtk.Label()
                 lbl.set_xalign(0)
-                lbl.set_markup(f"<b>{GLib.markup_escape_text(str(champ.get('name') or '—'))}</b> · "
+                lbl.set_markup(f"<span foreground='#b9a7ff' weight='bold'>{GLib.markup_escape_text(str(champ.get('name') or '—'))}</span> · "
                                f"{self.t('порт')} {champ.get('port')} · EMA {champ.get('ms')} ms · {age} с")
                 w.pack_start(lbl, False, False, 0)
             else:
@@ -689,7 +689,7 @@ class SettingsWindow(Gtk.Window):
                 name_l.set_xalign(0)
                 name_l.set_size_request(170, -1)
                 name_l.set_markup(
-                    f"<b>{GLib.markup_escape_text(str(m.get('member')))}</b> "
+                    f"<span foreground='#b9a7ff' weight='bold'>{GLib.markup_escape_text(str(m.get('member')))}</span> "
                     f"<span foreground='{'#7bd88f' if ok else '#ff7b7b'}'>{'✓' if ok else '✗'}</span>"
                     + (f" {m.get('latency_ms')} ms" if m.get("latency_ms") is not None else ""))
                 row.pack_start(name_l, False, False, 0)
@@ -711,7 +711,7 @@ class SettingsWindow(Gtk.Window):
                         snames.append(sn)
             for mname, mm in svcs.items():
                 mm = mm or {}
-                parts = [f"<b>{GLib.markup_escape_text(str(mname))}</b>"]
+                parts = [f"<span foreground='#b9a7ff' weight='bold'>{GLib.markup_escape_text(str(mname))}</span>"]
                 for sn in snames[:8]:
                     v = mm.get(sn) or {}
                     col = "#7bd88f" if v.get("ok") else "#ff7b7b"
@@ -733,8 +733,17 @@ class SettingsWindow(Gtk.Window):
             for e in events[:15]:
                 lbl = Gtk.Label()
                 lbl.set_xalign(0)
-                lbl.set_markup(f"<small>{time.strftime('%H:%M:%S', time.localtime(e.get('ts') or 0))}</small>  "
-                               f"{GLib.markup_escape_text(str(e.get('text') or ''))}")
+                hm = f"<small>{time.strftime('%H:%M:%S', time.localtime(e.get('ts') or 0))}</small>  "
+                mem = str(e.get("member") or "")
+                txs = str(e.get("text") or "")
+                if mem and txs.startswith(mem):
+                    rest = txs[len(mem):].lstrip(" →:")
+                    lbl.set_markup(hm + f"<span foreground='#b9a7ff' weight='bold'>{GLib.markup_escape_text(mem)}</span> "
+                                   + GLib.markup_escape_text(rest))
+                else:
+                    lbl.set_markup(hm + GLib.markup_escape_text(txs))
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl.set_tooltip_text(txs)
                 w.pack_start(lbl, False, False, 0)
             if not events:
                 w.pack_start(self._dim("пусто"), False, False, 0)
@@ -752,7 +761,7 @@ class SettingsWindow(Gtk.Window):
                 lbl = Gtk.Label()
                 lbl.set_xalign(0)
                 lbl.set_markup(f"<span foreground='{'#7bd88f' if ok else '#ff7b7b'}'>{'✓' if ok else '✗'}</span> "
-                               f"<b>{GLib.markup_escape_text(str(t.get('name')))}</b>{ms}{code}")
+                               f"<span foreground='#b9a7ff' weight='bold'>{GLib.markup_escape_text(str(t.get('name')))}</span>{ms}{code}")
                 w.pack_start(lbl, False, False, 0)
             if not tg:
                 w.pack_start(self._dim("пусто"), False, False, 0)
@@ -768,8 +777,10 @@ class SettingsWindow(Gtk.Window):
                 okn = c.get("ok_n") or 0
                 pct = (100.0 * okn / tot) if tot else 0
                 av = f"~{c.get('avg_ms'):.0f} ms" if c.get("avg_ms") is not None else "—"
-                lbl = Gtk.Label(label=f"{c.get('member')} · {c.get('service')} · {okn}/{tot} ({pct:.0f}%) · {av}")
+                lbl = Gtk.Label()
                 lbl.set_xalign(0)
+                lbl.set_markup(f"<span foreground='#b9a7ff' weight='bold'>{GLib.markup_escape_text(str(c.get('member')))}</span>"
+                               f" · {GLib.markup_escape_text(str(c.get('service')))} · {okn}/{tot} ({pct:.0f}%) · {av}")
                 w.pack_start(lbl, False, False, 0)
             if not cov:
                 w.pack_start(self._dim("скан ещё не выполнялся"), False, False, 0)

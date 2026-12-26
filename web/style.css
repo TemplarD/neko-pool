@@ -63,3 +63,4 @@ tbody tr:nth-child(even) td { background: rgba(255,255,255,.045); }
 .chip button { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 13px; padding: 0 4px; }
 .chip button:hover { color: var(--fg); }
 #ctl-bypass-panel textarea { background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 13px; font-family: inherit; }
+.nm { font-weight: 600; color: var(--accent, #b9a7ff); }

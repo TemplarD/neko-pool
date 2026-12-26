@@ -140,7 +140,7 @@ loaders.dashboard = async () => {
     const c = st.counts || {};
     const champ = st.champion;
     $('#champ-card').innerHTML = champ
-      ? `Чемпион: <b>${esc(champ.name)}</b> · порт ${esc(champ.port)} · EMA <b>${esc(champ.ms)} ms</b>`
+      ? `Чемпион: <b class="nm">${esc(champ.name)}</b> · порт ${esc(champ.port)} · EMA <b>${esc(champ.ms)} ms</b>`
       : 'Чемпион: <span class="warn">нет данных</span>';
     $('#counters').innerHTML = [
       ['Смен чемпиона (24ч)', c.champion_switches_24h],
@@ -153,7 +153,7 @@ loaders.dashboard = async () => {
     const members = st.members || [];
     $('#members').innerHTML = members.map(m => `
       <div class="member-card">
-        <h3>${esc(m.member)} <span class="${m.ok ? 'ok' : 'bad'}">${m.ok ? '✓' : '✗'}</span></h3>
+        <h3 class="nm">${esc(m.member)} <span class="${m.ok ? 'ok' : 'bad'}">${m.ok ? '✓' : '✗'}</span></h3>
         <div class="ms">${m.latency_ms != null ? m.latency_ms + ' ms' : '—'} · проверен ${fmtTime(m.ts)}</div>
         <canvas data-member="${esc(m.member)}"></canvas>
       </div>`).join('') || '<div class="card">Пока нет данных — коллектор ещё не собрал историю.</div>';
@@ -171,7 +171,7 @@ loaders.dashboard = async () => {
     const rows = Object.entries(svcs);
     $('#services').innerHTML = rows.length && names.length ? `
       <table class="heat"><thead><tr><th>Member</th>${names.map(n => `<th>${esc(n)}</th>`).join('')}</tr></thead>
-      <tbody>${rows.map(([m, o]) => `<tr><td>${esc(m)}</td>${names.map(n => {
+      <tbody>${rows.map(([m, o]) => `<tr><td class="nm">${esc(m)}</td>${names.map(n => {
         const v = (o || {})[n];
         return `<td class="cell ${v ? (v.ok ? 'ok' : 'bad') : ''}" title="${esc(m)} → ${esc(n)}: ${v ? (v.ok ? 'жив' : '✗') : 'нет данных'}">${v ? (v.ok ? '✓' : '✗') : '·'}</td>`;
       }).join('')}</tr>`).join('')}</tbody></table>` : '<span class="warn">нет данных</span>';
@@ -191,7 +191,7 @@ loaders.timeline = async () => {
   try {
     const rows = await api(`/api/timeline?hours=${hours}&limit=500&kind=${encodeURIComponent(kind)}`);
     $('#tl-table tbody').innerHTML = rows.map(r => `
-      <tr><td>${fmtTime(r.ts)}</td><td>${esc(r.kind)}</td><td>${esc(r.member)}</td><td>${esc(r.text)}</td></tr>`).join('')
+      <tr><td>${fmtTime(r.ts)}</td><td>${esc(r.kind)}</td><td class="nm">${esc(r.member)}</td><td>${esc(r.text)}</td></tr>`).join('')
       || '<tr><td colspan="4" class="warn">пусто</td></tr>';
     makeSortable($('#tl-table'));
     filterTableRows('#tl-table', $('#tl-q').value);
@@ -215,7 +215,7 @@ loaders.nodes = async () => {
     const country = $('#nd-country').value;
     const d = await api(`/api/nodes?limit=${ND_LIMIT}&offset=${ndOffset}&sub=${encodeURIComponent(subs)}&q=${encodeURIComponent(q)}&country=${encodeURIComponent(country)}`);
     $('#nd-table tbody').innerHTML = d.nodes.map(r => `
-      <tr><td>${esc(r.sub)}</td><td>${esc(r.tag)}</td><td>${esc(r.type)}</td><td>${esc(r.server)}</td><td>${esc(r.server_port)}</td><td>${esc(r.country || '')}</td></tr>`).join('')
+      <tr><td class="nm">${esc(r.sub)}</td><td title="${esc(r.tag)}">${esc(r.tag)}</td><td>${esc(r.type)}</td><td>${esc(r.server)}</td><td>${esc(r.server_port)}</td><td>${esc(r.country || '')}</td></tr>`).join('')
       || '<tr><td colspan="6" class="warn">пусто</td></tr>';
     const pages = Math.ceil(d.total / ND_LIMIT) || 1;
     $('#nd-page').textContent = `${pages ? Math.floor(ndOffset / ND_LIMIT) + 1 : 0} / ${pages} (всего ${d.total})`;
@@ -234,7 +234,7 @@ loaders.subs = async () => {
   try {
     const rows = await api('/api/subscriptions');
     $('#subs-table tbody').innerHTML = rows.map(r => `
-      <tr><td>${esc(r.name)}</td><td>${esc(r.source_kind || '—')}</td><td>${esc(r.source_path || '—')}</td><td>${esc(r.node_count ?? '—')}</td><td>${r.last_seen ? fmtTime(r.last_seen) : '—'}</td></tr>`).join('')
+      <tr><td class="nm">${esc(r.name)}</td><td>${esc(r.source_kind || '—')}</td><td>${esc(r.source_path || '—')}</td><td>${esc(r.node_count ?? '—')}</td><td>${r.last_seen ? fmtTime(r.last_seen) : '—'}</td></tr>`).join('')
       || '<tr><td colspan="5" class="warn">пусто</td></tr>';
     // наполнить фильтр подписок на вкладке нод
     const sel = $('#nd-sub');
@@ -248,7 +248,7 @@ loaders.scan = async () => {
   try {
     const cov = await api('/api/scan-coverage');
     $('#scan-cov tbody').innerHTML = cov.map(r => `
-      <tr><td>${esc(r.member)}</td><td>${esc(r.service)}</td><td>${r.total}</td>
+      <tr><td class="nm">${esc(r.member)}</td><td>${esc(r.service)}</td><td>${r.total}</td>
       <td class="${r.ok_n ? 'ok' : 'bad'}">${r.ok_n}</td>
       <td>${r.total ? Math.round(100 * r.ok_n / r.total) : 0}%</td>
       <td>${r.avg_ms != null ? Math.round(r.avg_ms) : '—'}</td></tr>`).join('')
@@ -258,7 +258,7 @@ loaders.scan = async () => {
     const member = $('#me-member').value;
     const rows = await api(`/api/member-errors?hours=24&limit=300&member=${encodeURIComponent(member)}`);
     $('#me-table tbody').innerHTML = rows.map(r => `
-      <tr><td>${fmtTime(r.ts)}</td><td>${esc(r.member)}</td><td class="${r.level === 'ERROR' ? 'bad' : 'warn'}">${esc(r.level)}</td>
+      <tr><td>${fmtTime(r.ts)}</td><td class="nm">${esc(r.member)}</td><td class="${r.level === 'ERROR' ? 'bad' : 'warn'}">${esc(r.level)}</td>
       <td>${esc(r.tag || '')}</td><td>${esc((r.message || '').slice(0, 120))}</td></tr>`).join('')
       || '<tr><td colspan="5" class="ok">чисто</td></tr>';
     const sel = $('#me-member'); const cur = sel.value;
@@ -279,14 +279,14 @@ loaders.llm = async () => {
     const targets = d.targets || [];
     $('#llm-cards').innerHTML = targets.map(t => `
       <div class="member-card">
-        <h3>${esc(t.name)} <span class="${t.ok ? 'ok' : 'bad'}">${t.ok ? '✓' : '✗'}</span></h3>
+        <h3 class="nm">${esc(t.name)} <span class="${t.ok ? 'ok' : 'bad'}">${t.ok ? '✓' : '✗'}</span></h3>
         <div class="ms">${t.ms != null ? Math.round(t.ms) + ' ms' : '—'}${t.code ? ' · HTTP ' + t.code : ''} · ${esc(t.kind || '')} · ${fmtTime(t.ts)}</div>
         ${t.error ? `<div class="ms bad" title="${esc(t.error)}">${esc(String(t.error).slice(0, 80))}</div>` : ''}
         <canvas data-spark="${esc(t.name)}"></canvas>
       </div>`).join('') || '<div class="card warn">Проб ещё не было — подождите интервал или нажмите «Пробить сейчас».</div>';
     $$('#llm-cards canvas').forEach(cv => drawSpark(cv, (d.series || {})[cv.dataset.spark]));
     $('#llm-table tbody').innerHTML = targets.map(t => `
-      <tr><td>${esc(t.name)}</td><td>${esc(t.kind || '')}</td>
+      <tr><td class="nm">${esc(t.name)}</td><td>${esc(t.kind || '')}</td>
       <td class="${t.ok ? 'ok' : 'bad'}">${t.ok ? 'жив' : '✗ мёртв'}</td>
       <td>${t.ms != null ? Math.round(t.ms) : '—'}</td><td>${t.code ?? '—'}</td>
       <td>${fmtTime(t.ts)}</td><td title="${esc(t.url || '')}">${esc(t.error || t.url || '')}</td></tr>`).join('')
@@ -549,7 +549,7 @@ loaders.control = async () => {
         ? `<span class="${mcls(t.assign_member)}">${esc(t.assign_member)}</span>:${esc(t.assign_node)}${t.assign_ms != null ? ` <span class="ok">${t.assign_ms} ms</span>` : ''}`
         : '—';
       return `<tr>
-        <td><b>${esc(t.name)}</b></td><td>${esc(t.kind || '')}</td>
+        <td><b class="nm">${esc(t.name)}</b></td><td>${esc(t.kind || '')}</td>
         <td title="${esc(t.url || '')}">${esc((t.url || '').slice(0, 44))}</td>
         <td>${best}</td>
         <td>${asg}</td>
