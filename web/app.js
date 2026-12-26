@@ -5,9 +5,14 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 async function api(path, opts) {
   opts = opts || {};
   const method = (opts.method || 'GET').toUpperCase();
+  const hdr = Object.assign({}, opts.headers || {});
   if (method !== 'GET' && method !== 'HEAD') {
-    opts.headers = Object.assign({'X-NekoPool-Client': '1'}, opts.headers || {});
+    if (!hdr['X-NekoPool-Client'] && !hdr['x-nekopool-client']) hdr['X-NekoPool-Client'] = '1';
   }
+  if (typeof opts.body === 'string' && !hdr['Content-Type'] && !hdr['content-type']) {
+    hdr['Content-Type'] = 'application/json';
+  }
+  if (Object.keys(hdr).length) opts.headers = hdr;
   const res = await fetch(path, opts);
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return res.json();
