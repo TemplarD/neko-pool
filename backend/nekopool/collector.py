@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -195,6 +196,31 @@ class Collector:
         if self._poll_count % 300 == 0:
             self.conn.execute("DELETE FROM member_log_errors WHERE ts < ?", (time.time() - 7 * 86400,))
         self.conn.commit()
+        # лимиты размера истории и логов (настройки history_max_mb / logs_max_mb; ~раз в 5 минут)
+        if self._poll_count % 150 == 0:
+            self._maintenance()
+
+    def _maintenance(self) -> None:
+        """Обрезка истории под лимит (МБ) и подрезка разросшихся *.log (старые замещаются)."""
+        from . import db as _db
+        try:
+            from . import control as _control
+            st = _control.settings()
+        except Exception:
+            return
+        hm = int(st.get("history_max_mb") or 0)
+        if hm > 0:
+            try:
+                if _db.db_files_bytes() > hm * 1024 * 1024:
+                    _db.prune_history(self.conn, hm * 1024 * 1024)
+            except Exception as e:
+                print(f"[neko-pool] prune history error: {e}", file=sys.stderr)
+        lm = int(st.get("logs_max_mb") or 0)
+        if lm > 0:
+            try:
+                _db.cap_log_files(None, lm)
+            except Exception:
+                pass
 
     def run_forever(self) -> None:
         while not self._stopped:

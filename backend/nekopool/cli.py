@@ -57,9 +57,7 @@ def cmd_status() -> int:
         print("Чемпион: нет данных")
 
     # последний check по каждому member'у
-    rows = conn.execute(
-        """SELECT member, ok, latency_ms, ts FROM checks c1
-           WHERE ts = (SELECT MAX(ts) FROM checks c2 WHERE c2.member = c1.member)""").fetchall()
+    rows = conn.execute("SELECT member, ok, latency_ms, ts FROM latest_checks").fetchall()
     if rows:
         parts = []
         for r in sorted(rows, key=lambda r: r["member"]):
@@ -95,9 +93,7 @@ def cmd_status() -> int:
         print("Подписки: " + ", ".join(f"{r['name']}({r['source_kind']}, {r['node_count']} нод)" for r in subs))
 
     # последние пробы LLM-эндпоинтов
-    prows = conn.execute(
-        """SELECT p.name, p.ok, p.ms, p.code, p.ts FROM probes p
-           WHERE p.ts = (SELECT MAX(ts) FROM probes p2 WHERE p2.name = p.name)""").fetchall()
+    prows = conn.execute("SELECT name, ok, ms, code, ts FROM latest_probes").fetchall()
     if prows:
         parts = []
         for r in sorted(prows, key=lambda r: r["name"]):

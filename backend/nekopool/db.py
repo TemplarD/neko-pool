@@ -1,8 +1,11 @@
-"""SQLite: схема и подключение (WAL, busy_timeout)."""
+"""SQLite: схема и подключение (WAL, busy_timeout), обслуживание истории."""
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
+
+from . import config
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS checks(
@@ -203,6 +206,37 @@ CREATE TABLE IF NOT EXISTS member_nodes(
   ts REAL,
   PRIMARY KEY(member, node)
 );
+
+-- быстрые «последние» значения (обновляются триггерами): /api/status, /api/probes и CLI
+-- не зависят от размера истории (при 1 ГБ БД и 1000 нод — мгновенно)
+CREATE TABLE IF NOT EXISTS latest_checks(
+  member TEXT PRIMARY KEY,
+  ts REAL NOT NULL,
+  ok INTEGER NOT NULL,
+  latency_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS latest_probes(
+  name TEXT PRIMARY KEY,
+  ts REAL NOT NULL,
+  kind TEXT,
+  url TEXT,
+  ok INTEGER NOT NULL,
+  ms REAL,
+  code INTEGER,
+  error TEXT
+);
+CREATE TRIGGER IF NOT EXISTS trg_checks_latest AFTER INSERT ON checks
+BEGIN
+  INSERT OR REPLACE INTO latest_checks(member, ts, ok, latency_ms)
+  SELECT NEW.member, NEW.ts, NEW.ok, NEW.latency_ms
+  WHERE NEW.ts >= COALESCE((SELECT ts FROM latest_checks WHERE member = NEW.member), 0);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_probes_latest AFTER INSERT ON probes
+BEGIN
+  INSERT OR REPLACE INTO latest_probes(name, ts, kind, url, ok, ms, code, error)
+  SELECT NEW.name, NEW.ts, NEW.kind, NEW.url, NEW.ok, NEW.ms, NEW.code, NEW.error
+  WHERE NEW.ts >= COALESCE((SELECT ts FROM latest_probes WHERE name = NEW.name), 0);
+END;
 """
 
 
@@ -214,7 +248,7 @@ MIGRATIONS = [
 ]
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
@@ -242,9 +276,26 @@ def connect(path: str | Path) -> sqlite3.Connection:
     if ver < SCHEMA_VERSION:
         conn.executescript(SCHEMA)
         _migrate(conn)
+        if ver < 3:
+            _backfill_latest(conn)
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         conn.commit()
     return conn
+
+
+def _backfill_latest(conn: sqlite3.Connection) -> None:
+    """Разовое заполнение latest_checks / latest_probes из истории (миграция на схему v3)."""
+    try:
+        conn.execute("""INSERT OR REPLACE INTO latest_checks(member, ts, ok, latency_ms)
+            SELECT c.member, c.ts, c.ok, c.latency_ms FROM checks c
+            JOIN (SELECT member, MAX(ts) AS mts FROM checks GROUP BY member) m
+              ON c.member = m.member AND c.ts = m.mts""")
+        conn.execute("""INSERT OR REPLACE INTO latest_probes(name, ts, kind, url, ok, ms, code, error)
+            SELECT p.name, p.ts, p.kind, p.url, p.ok, p.ms, p.code, p.error FROM probes p
+            JOIN (SELECT name, MAX(ts) AS mts FROM probes GROUP BY name) m
+              ON p.name = m.name AND p.ts = m.mts""")
+    except sqlite3.Error:
+        pass
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -252,3 +303,138 @@ def _migrate(conn: sqlite3.Connection) -> None:
         cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]
         if column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+
+# ===================== обслуживание истории =====================
+
+#: таблицы истории с колонкой ts — их обрезаем при нехватке места (старые записи первыми)
+HISTORY_TABLES = (
+    "member_log_errors", "checks", "probes", "service_checks", "service_matrix",
+    "site_hit_log", "champion_events", "rescan_events", "member_events",
+    "scan_imports", "scan_nodes",
+)
+
+
+def db_files_bytes() -> int:
+    """Суммарный размер файлов БД (history.db + -wal + -shm)."""
+    total = 0
+    p = config.db_path()
+    for q in (p, Path(str(p) + "-wal"), Path(str(p) + "-shm")):
+        try:
+            total += q.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def logs_bytes(directory: str | Path | None = None) -> int:
+    """Суммарный размер *.log в каталоге состояния proxy-pool."""
+    total = 0
+    d = Path(directory) if directory is not None else config.POOL_STATE_DIR
+    try:
+        for q in d.glob("*.log"):
+            try:
+                total += q.stat().st_size
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return total
+
+
+def storage_info() -> dict:
+    """Размеры для настроек: история (БД) и логи."""
+    return {"db_bytes": db_files_bytes(), "logs_bytes": logs_bytes()}
+
+
+def prune_history(conn: sqlite3.Connection, max_bytes: int, keep_tail: int = 30) -> dict:
+    """Обрезать самые старые записи истории, чтобы файл БД влез в max_bytes (0 — без лимита).
+
+    Удаляем долю строк пропорционально по всем таблицам истории (ORDER BY ts ASC — старые
+    первыми), затем VACUUM возвращает место ОС. Последние keep_tail строк каждой таблицы
+    не трогаем, чтобы свежие данные остались.
+    """
+    before = db_files_bytes()
+    res = {"before": before, "after": before, "deleted": 0, "vacuumed": False}
+    if max_bytes <= 0 or before <= max_bytes:
+        return res
+    target = int(max_bytes * 0.90)
+    for _ in range(3):
+        cur = db_files_bytes()
+        if cur <= max_bytes:
+            break
+        counts = []
+        for tname in HISTORY_TABLES:
+            try:
+                n = conn.execute(f'SELECT COUNT(*) FROM "{tname}"').fetchone()[0]
+            except sqlite3.Error:
+                continue
+            if n > 0:
+                counts.append((tname, int(n)))
+        total_rows = sum(n for _, n in counts)
+        if not total_rows:
+            break
+        frac = min(0.95, max(0.02, (cur - target) / float(cur)))
+        for tname, n in counts:
+            del_n = min(int(n * frac), max(0, n - min(n, keep_tail)))
+            if del_n <= 0:
+                continue
+            try:
+                conn.execute(
+                    f'DELETE FROM "{tname}" WHERE rowid IN '
+                    f'(SELECT rowid FROM "{tname}" ORDER BY ts ASC LIMIT ?)', (del_n,))
+            except sqlite3.Error:
+                continue
+            res["deleted"] += del_n
+        conn.commit()
+        try:
+            conn.execute("VACUUM")
+            res["vacuumed"] = True
+        except sqlite3.Error:
+            pass
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+    res["after"] = db_files_bytes()
+    return res
+
+
+def cap_log_files(directory: str | Path | None = None, max_mb: int = 0, keep_ratio: float = 0.8) -> int:
+    """Ограничить размер *.log: при превышении оставить хвост (in-place, без переименования).
+
+    Файл остаётся тем же inode: процесс, пишущий с O_APPEND (logging FileHandler и т.п.),
+    продолжает дописывать новые записи в конец, старые «замещаются» новыми.
+    Возвращает число подрезанных файлов.
+    """
+    if not max_mb or int(max_mb) <= 0:
+        return 0
+    d = Path(directory) if directory is not None else config.POOL_STATE_DIR
+    limit = int(max_mb) * 1024 * 1024
+    cut = 0
+    try:
+        files = list(d.glob("*.log"))
+    except OSError:
+        return 0
+    for q in files:
+        try:
+            sz = q.stat().st_size
+        except OSError:
+            continue
+        if sz <= limit:
+            continue
+        keep = max(1024, int(limit * keep_ratio))
+        try:
+            with open(q, "r+b") as f:
+                f.seek(sz - keep)
+                tail = f.read(keep)
+                nl = tail.find(b"\n")
+                if 0 <= nl < len(tail) - 1:
+                    tail = tail[nl + 1:]
+                f.seek(0)
+                f.write(tail)
+                f.truncate(len(tail))
+            cut += 1
+        except OSError:
+            continue
+    return cut

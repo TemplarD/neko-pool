@@ -237,6 +237,16 @@
     "кольцевая схема: вход в центре, подписки по кольцам, интернет — внешний круг": "ring layout: input in the centre, subscriptions in circles, internet on the outer circle",
     "проверок нет": "no checks yet",
     "нода": "node",
-    "нода не выбрана": "no node selected"
+    "нода не выбрана": "no node selected",
+    "Текстовый режим обзора (без анимации)": "Text overview mode (no animation)",
+    "Лимит истории, МБ (0 — без лимита):": "History limit, MB (0 — unlimited):",
+    "Лимит логов, МБ (0 — без лимита):": "Logs limit, MB (0 — unlimited):",
+    "настройки: лимит истории и логов (размер истории)": "settings: history and logs limit (history size)",
+    "настройки: лимит истории и логов": "settings: history and logs limit",
+    "Облегчённый режим для слабых ПК: вместо анимации — текстовая таблица подписок, статусов, активных нод и умных целей. Анимация канвы отключается.": "Lightweight mode for weak PCs: a text table of subscriptions, statuses, active nodes and smart targets instead of animation. Canvas animation is disabled.",
+    "Максимальный размер истории (history.db), МБ. При превышении старые записи удаляются. 0 — без ограничения.": "Maximum history (history.db) size, MB. Old records are removed when exceeded. 0 — no limit.",
+    "Максимальный размер каждого *.log пула, МБ. При превышении старые записи замещаются новыми (файл подрезается). 0 — без ограничения.": "Maximum size of each pool *.log file, MB. Old records are replaced by new ones when exceeded. 0 — no limit.",
+    "Максимальный размер истории (history.db), МБ. При превышении старые записи удаляются, последние остаются. 0 — без ограничения.": "Maximum history (history.db) size, MB. Oldest records are removed, newest kept. 0 — no limit.",
+    "Максимальный размер каждого *.log пула (manager.log, member-*.log), МБ. При превышении старые записи замещаются новыми. 0 — без ограничения.": "Maximum size of each pool *.log file (manager.log, member-*.log), MB. Old records are replaced by new ones. 0 — no limit."
   }
 }

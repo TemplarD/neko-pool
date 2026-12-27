@@ -130,6 +130,7 @@
       <label><input type="checkbox" id="ctl-smart-en"> включён</label>
       <label>порт smart-фронта: <input id="ctl-smart-port" type="number" min="1024" max="65535" style="width:90px"></label>
       <span id="ctl-smart-state" class="hint"></span>
+      <button id="ctl-hist-gear" title="настройки: лимит истории и логов">⚙</button>
     </div>
     <div class="tablewrap"><table id="ctl-targets"><thead><tr>
       <th>Цель</th><th>Тип</th><th>URL</th><th>Лучшая</th><th>Назначено</th><th></th>
@@ -194,13 +195,16 @@
       <label>язык <select id="ctl-lang" title="Язык интерфейса NekoPool (трей и веб-панель)."><option>ru</option><option>en</option></select></label>
       <label><input type="checkbox" id="ctl-notify" title="Показывать уведомления о событиях пула (смена чемпиона, падения сервисов и т.п.)."> уведомления</label>
       <label><input type="checkbox" id="ctl-supervisor" title="Трей сам запускает и держит proxy-pool-manager, если служба proxy-pool.service не используется."> встроенный супервизор пула (без proxy-pool.service)</label>
+      <label>Лимит истории, МБ (0 — без лимита): <input id="ctl-hist-mb" type="number" min="0" max="1000000" style="width:90px" title="Максимальный размер истории (history.db), МБ. При превышении старые записи удаляются, последние остаются. 0 — без ограничения."></label>
+      <label>Лимит логов, МБ (0 — без лимита): <input id="ctl-logs-mb" type="number" min="0" max="100000" style="width:80px" title="Максимальный размер каждого *.log пула (manager.log, member-*.log), МБ. При превышении старые записи замещаются новыми. 0 — без ограничения."></label>
+      <span id="ctl-storage-info" class="hint"></span>
       <button id="ctl-save">Сохранить настройки</button>
     </div>
     <pre id="ctl-msg" class="card"></pre>
   </section>
 </main>
 
-<footer>neko-pool v0.3.7 · пульт управления · <span id="foot-status"></span></footer>
+<footer>neko-pool v0.3.8 · пульт управления · <span id="foot-status"></span></footer>
 <script src="app.js"></script>
 </body>
 </html>

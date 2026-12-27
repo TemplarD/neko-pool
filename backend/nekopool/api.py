@@ -178,9 +178,7 @@ def create_app() -> FastAPI:
 
     def _member_health() -> dict:
         day_ago = time.time() - 86400
-        rows = _rows(
-            "SELECT c1.member, c1.ok FROM checks c1 WHERE c1.ts >= ? AND c1.ts = "
-            "(SELECT MAX(ts) FROM checks c2 WHERE c2.member = c1.member)", (day_ago,))
+        rows = _rows("SELECT member, ok FROM latest_checks WHERE ts >= ?", (day_ago,))
         return {r["member"]: int(r.get("ok") or 0) for r in rows}
 
     def _traffic_snapshot() -> dict:
@@ -353,10 +351,7 @@ def create_app() -> FastAPI:
         day_ago = now - 86400
         champ = _read_json(config.POOL_STATE_DIR / "champion.json")
         services = _read_json(config.POOL_STATE_DIR / "services.json")
-        latest = _rows(
-            """SELECT c1.member, c1.ok, c1.latency_ms, c1.ts FROM checks c1
-               WHERE c1.ts >= ? AND c1.ts = (SELECT MAX(ts) FROM checks c2 WHERE c2.member = c1.member)""",
-            (day_ago,))
+        latest = _rows("SELECT member, ok, latency_ms, ts FROM latest_checks WHERE ts >= ?", (day_ago,))
         counts = {
             "champion_switches_24h": _rows("SELECT COUNT(*) n FROM champion_events WHERE ts>?", (day_ago,))[0]["n"],
             "rescans_24h": _rows("SELECT COUNT(*) n FROM rescan_events WHERE ts>?", (day_ago,))[0]["n"],
@@ -515,13 +510,17 @@ def create_app() -> FastAPI:
     def probes(hours: float = 24):
         """Последний результат по каждой цели + серия точек для спарклайна."""
         since = time.time() - hours * 3600
-        latest = _rows(
-            """SELECT p.ts, p.name, p.kind, p.url, p.ok, p.ms, p.code, p.error FROM probes p
-               WHERE p.ts = (SELECT MAX(ts) FROM probes p2 WHERE p2.name = p.name)""")
+        latest = _rows("SELECT ts, name, kind, url, ok, ms, code, error FROM latest_probes")
         hist = _rows("SELECT name, ts, ok, ms FROM probes WHERE ts>=? ORDER BY ts ASC LIMIT 20000", (since,))
         series: dict[str, list] = {}
         for r in hist:
             series.setdefault(r["name"], []).append([r["ts"], r["ok"], r["ms"]])
+        # прореживаем серии для спарклайнов (≤240 точек на цель): ответ ~в 10 раз легче,
+        # при 1000 целях / больших историях не тормозит сериализацию JSON
+        for nm_, pts_ in list(series.items()):
+            if len(pts_) > 240:
+                step_ = len(pts_) / 240.0
+                series[nm_] = [pts_[int(i * step_)] for i in range(239)] + [pts_[-1]]
         return {"targets": latest, "series": series, "configured": _probe_targets()}
 
     @app.post("/api/probes/run")

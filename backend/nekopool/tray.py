@@ -104,6 +104,7 @@ def _install_css() -> None:
 .stat-chip { padding: 1px 10px; border-radius: 12px; }
 .stat-chip:checked { color: #3fa576; font-weight: 700; border-color: #3fa576; }
 .sect-title { color: #3fa576; font-weight: 700; }
+.flash-on { color: #3fa576; font-weight: 700; background-color: rgba(63,165,118,0.28); }
 """)
     Gtk.StyleContext.add_provider_for_screen(screen, prov, 600)
     _CSS_DONE = True
@@ -185,16 +186,86 @@ class PoolCanvas(Gtk.DrawingArea):
         self.set_size_request(380, 190)
         self.set_hexpand(True)
         self.set_vexpand(True)
-        self._hits: list = []      # (x, y, w, h, tooltip) в логических координатах
-        self._geo = (0.0, 0.0, 1.0)  # (ox, oy, scale) — для перевода в device-координаты
+        self._hits: list = []      # (x, y, w, h, tooltip) — device-координаты
+        self._geo = (0.0, 0.0, 1.0)
         self._tip = None
-        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        # drag&drop узлов: перетаскивание с пружинным возвратом
+        self._node_hits: list = []          # [(idx, x, y, r)] — центры узлов (базовые)
+        self._node_dbg: list = []
+        self._drag_idx = None
+        self._drag_grab = (0.0, 0.0)
+        self._drag_off = (0.0, 0.0)
+        self._springs: dict = {}            # idx → (dx0, dy0, t0)
+        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK
+                        | Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
         self.set_has_tooltip(True)
         self.connect("motion-notify-event", self._on_motion)
         self.connect("leave-notify-event", self._on_leave)
+        self.connect("button-press-event", self._on_press)
+        self.connect("button-release-event", self._on_release)
         self.connect("draw", self.on_draw)
 
+    def _node_offsets(self, t):
+        """Смещения узлов: активное перетаскивание + пружинный возврат после отпускания."""
+        offs = {}
+        for idx in list(self._springs):
+            dx0, dy0, t0 = self._springs[idx]
+            e = t - t0
+            if e < 0 or e > 1.7:
+                self._springs.pop(idx, None)
+                continue
+            env = math.exp(-4.2 * e) * math.cos(6.5 * e)
+            offs[idx] = (dx0 * env, dy0 * env)
+        if self._drag_idx is not None:
+            offs[self._drag_idx] = self._drag_off
+        return offs
+
+    def _on_press(self, _w, ev):
+        if ev.button != 1:
+            return False
+        for (idx, nx, ny, nr) in self._node_hits:
+            pick = max(nr, 16.0)
+            if (ev.x - nx) ** 2 + (ev.y - ny) ** 2 <= pick * pick:
+                self._drag_idx = idx
+                self._drag_grab = (ev.x - nx, ev.y - ny)
+                self._drag_off = (0.0, 0.0)
+                self._springs.pop(idx, None)
+                if self._tip is not None:
+                    self._tip = None
+                    self.set_tooltip_text(None)
+                return True
+        return False
+
+    def _on_release(self, _w, ev):
+        if self._drag_idx is None:
+            return False
+        idx = self._drag_idx
+        dx, dy = self._drag_off
+        if math.hypot(dx, dy) > 3.0:
+            self._springs[idx] = (dx, dy, time.time())
+        self._drag_idx = None
+        self._drag_off = (0.0, 0.0)
+        self.queue_draw()
+        return True
+
     def _on_motion(self, _w, ev):
+        if self._drag_idx is not None:
+            base = None
+            for (idx, nx, ny, nr) in self._node_hits:
+                if idx == self._drag_idx:
+                    base = (nx, ny)
+                    break
+            if base is not None:
+                dx = ev.x - base[0] - self._drag_grab[0]
+                dy = ev.y - base[1] - self._drag_grab[1]
+                lim = 160.0
+                d = math.hypot(dx, dy)
+                if d > lim:
+                    dx *= lim / d
+                    dy *= lim / d
+                self._drag_off = (dx, dy)
+                self.queue_draw()
+            return False
         try:
             ox, oy, k = self._geo
             lx = (ev.x - ox) / k
@@ -319,6 +390,7 @@ class PoolCanvas(Gtk.DrawingArea):
         W, H = max(alloc.width, 320), max(alloc.height, 160)
         t = time.time()
         self._hits = []
+        self._node_hits = []
         self._geo = (0.0, 0.0, 1.0)
         self._round_rect(cr, 0.5, 0.5, W - 1, H - 1, 16)
         cr.set_source_rgba(0.095, 0.09, 0.16, 1.0)
@@ -409,6 +481,7 @@ class PoolCanvas(Gtk.DrawingArea):
             "front": front, "members_state": members_state, "note_txt": note_txt,
             "by_member": by_member, "smart": smart, "current": current,
         }
+        ctx["offs"] = self._node_offsets(t)
         if (getattr(self.app, "anim_mode", "list") or "list") == "ring":
             self._draw_ring(cr, ctx)
         else:
@@ -537,8 +610,11 @@ class PoolCanvas(Gtk.DrawingArea):
         # ---- линии от входа к members: толщина — трафик, точки — соединения ----
         traffic = ctx["smart"].get("traffic") or {}
         tmembers = traffic.get("members") or {}
-        for x, y, s in pts:
+        offs = ctx.get("offs") or {}
+        for idx_l, (x, y, s) in enumerate(pts):
             name = s.get("name")
+            dxl, dyl = offs.get(idx_l, (0.0, 0.0))
+            xx, yy = x + dxl, y + dyl
             stt = tmembers.get(name) or {}
             conns = int(stt.get("conns") or 0)
             nbytes = int(stt.get("bytes") or 0)
@@ -549,10 +625,10 @@ class PoolCanvas(Gtk.DrawingArea):
             else:
                 lw = 1.3
                 col = (0.45, 0.40, 0.75, 0.16)
-            p1 = (bx + bw + 20 * k, y - 30 * k + 2.5 * k * math.sin(t * 1.7 + x * 0.05))
-            p2 = (x - 30 * k, y - 40 * k + 2.5 * k * math.sin(t * 2.3 + y * 0.05 + 1.3))
+            p1 = (bx + bw + 20 * k, yy - 30 * k + 2.5 * k * math.sin(t * 1.7 + xx * 0.05))
+            p2 = (xx - 30 * k, yy - 40 * k + 2.5 * k * math.sin(t * 2.3 + yy * 0.05 + 1.3))
             p0 = (bx + bw - 8 * k, by + bh)
-            p3 = (x, y - 16 * k)
+            p3 = (xx, yy - 16 * k)
             cr.set_source_rgba(*col)
             cr.set_line_width(max(0.8, lw * k))
             cr.move_to(*p0)
@@ -584,6 +660,10 @@ class PoolCanvas(Gtk.DrawingArea):
             inf = infos[idx]
             name = inf["name"]
             is_champ = name == champ_name
+            self._node_hits.append((idx, x, y, R1 * km))
+            dx_, dy_ = offs.get(idx, (0.0, 0.0))
+            x = x + dx_
+            y = y + dy_
             self._draw_node_circle(cr, x, y, R1 * km, inf, is_champ, t, km)
             hh = max(R1 * km, (inf["name_w"] / 2 if text_ok else 0.0))
             self._hits.append((x - hh, y - R1 * km, 2 * hh, 2 * R1 * km + (18 * km if text_ok else 0), inf["tip"]))
@@ -614,13 +694,14 @@ class PoolCanvas(Gtk.DrawingArea):
 
         # ---- бегущие точки: вход → чемпион (если трафика ещё нет) ----
         if not tmembers and text_ok:
-            for x, y, s in pts:
+            for idx_c, (x, y, s) in enumerate(pts):
                 if s.get("name") != champ_name:
                     continue
+                dxc, dyc = offs.get(idx_c, (0.0, 0.0))
                 for kk in range(5):
                     ph = (t * 0.55 + kk * 0.2) % 1.0
-                    px = bx + bw + (x - bx - bw) * ph
-                    py = (by + bh) + (y - 16 * k - by - bh) * ph + math.sin(ph * math.pi) * 14 * k
+                    px = bx + bw + (x + dxc - bx - bw) * ph
+                    py = (by + bh) + (y + dyc - 16 * k - by - bh) * ph + math.sin(ph * math.pi) * 14 * k
                     cr.set_source_rgba(0.75, 0.62, 1.0, 0.85 * (1 - abs(ph - 0.5)))
                     cr.arc(px, py, 2.4 * k, 0, 2 * math.pi)
                     cr.fill()
@@ -642,9 +723,10 @@ class PoolCanvas(Gtk.DrawingArea):
                     badge_pos[(idx, r)] = rx
         if text_ok:
             for idx in range(cnt):
-                x, y = xs[idx], yc
+                dxb, dyb = offs.get(idx, (0.0, 0.0))
+                x, y = xs[idx] + dxb, yc + dyb
                 for r, (tn, tip, tw) in enumerate(infos[idx]["badges"][:max_badges]):
-                    tx = badge_pos.get((idx, r), x) - tw / 2
+                    tx = badge_pos.get((idx, r), xs[idx]) + dxb - tw / 2
                     ty = y + (R1 + 61) * km + r * 16 * km
                     self._round_rect(cr, tx, ty, tw, 13 * km, 5 * km)
                     cr.set_source_rgba(0.25, 0.55, 0.45, 0.75)
@@ -658,9 +740,10 @@ class PoolCanvas(Gtk.DrawingArea):
 
         # ---- интернет справа: линия от чемпиона + бегущие точки ----
         champ_pt = None
-        for x, y, s in pts:
+        for idx_c, (x, y, s) in enumerate(pts):
             if s.get("name") == champ_name:
-                champ_pt = (x, y)
+                dxc, dyc = offs.get(idx_c, (0.0, 0.0))
+                champ_pt = (x + dxc, y + dyc)
                 break
         ix, iy = W - 84 * k, 88 * k
         if champ_pt is not None:
@@ -689,7 +772,7 @@ class PoolCanvas(Gtk.DrawingArea):
     # ---------------- режим «кольцо» (вход в центре, подписки вокруг) ----------------
 
     @staticmethod
-    def _ring_layout(subs_infos, ks, detail, R1, CH1_full, R_max):
+    def _ring_layout(subs_infos, ks, detail, R1, CH1_full, R_max, badges_w1=None):
         """Разложить узлы по концентрическим кольцам (заполняя внутренние первыми).
 
         detail: 0 — только круги; 1 — имя; 2 — имя + чип/пинг; 3 — + адрес.
@@ -717,6 +800,9 @@ class PoolCanvas(Gtk.DrawingArea):
                     w = max(w, inf["node_w1"])
                 if detail >= 3 and inf["server"] and inf["addr_w1"]:
                     w = max(w, inf["addr_w1"])
+                bw_ = (badges_w1 or {}).get(inf["name"]) or []
+                if detail >= 2 and bw_:
+                    w = max(w, max(bw_[:2]))
                 slot = (w + 10.0) * ks
                 if taken and used + slot > arc_cap:
                     break
@@ -751,18 +837,23 @@ class PoolCanvas(Gtk.DrawingArea):
                 if detail == 0:
                     ext = 0.0
                 elif abs(uy) > 0.5:
+                    bw_ = (badges_w1 or {}).get(inf["name"]) or []
+                    mb_ = min(2, len(bw_)) * 16.5 if detail >= 2 and bw_ else 0.0
                     if uy > 0:      # подпись снизу от узла
                         ext = 11.0 + (17.0 if detail >= 2 and inf["node_w1"] else 0.0) \
-                                    + (11.0 if detail >= 3 and inf["server"] else 0.0) + 2.0
+                                    + (11.0 if detail >= 3 and inf["server"] else 0.0) + mb_ + 2.0
                     else:           # сверху
                         ext = 4.0 + 10.5 + ((4.0 + 13.0) if detail >= 2 and inf["node_w1"] else 0.0) \
-                                    + ((3.0 + 8.3) if detail >= 3 and inf["server"] else 0.0) + 2.0
+                                    + ((3.0 + 8.3) if detail >= 3 and inf["server"] else 0.0) + mb_ + 2.0
                 else:               # вбок
                     w = inf["name_w1"]
                     if detail >= 2 and inf["node_w1"]:
                         w = max(w, inf["node_w1"])
                     if detail >= 3 and inf["addr_w1"]:
                         w = max(w, inf["addr_w1"])
+                    bw_ = (badges_w1 or {}).get(inf["name"]) or []
+                    if detail >= 2 and bw_:
+                        w = max(w, max(bw_[:2]))
                     ext = 6.0 + w + 2.0
                 need_r = max(need_r, r_j + (R1 + ext) * ks)
         R_net = need_r + 10.0 * ks
@@ -783,6 +874,8 @@ class PoolCanvas(Gtk.DrawingArea):
 
         # ---- подбор масштаба: уменьшаем узлы, пока кольца не влезут ----
         best = None
+        by_member = ctx.get("by_member") or {}
+        badges_w1 = {inf["name"]: [b[2] for b in (by_member.get(inf["name"]) or [])] for inf in infos1}
         ks_c = k_raw * 1.05 * max(0.5, min(1.0, k_n))
         if ks_c > k_raw * 1.05:
             ks_c = k_raw * 1.05
@@ -791,7 +884,7 @@ class PoolCanvas(Gtk.DrawingArea):
             if ks < 0.04:
                 break
             detail = 3 if ks >= 0.85 else (2 if ks >= 0.58 else (1 if ks >= 0.40 else 0))
-            lay = self._ring_layout(infos1, ks, detail, R1, CH1, R_max)
+            lay = self._ring_layout(infos1, ks, detail, R1, CH1, R_max, badges_w1)
             if lay is not None:
                 best = (ks, detail, lay[0], lay[1])
                 break
@@ -841,24 +934,19 @@ class PoolCanvas(Gtk.DrawingArea):
         tmembers = traffic.get("members") or {}
         pos: dict = {}
 
-        # мягкое свечение внутри круга интернета: плавно уходит в фон к краю
-        R_in = R_net if best is not None else R_max * 0.6
-        glow = 0.55 + 0.45 * math.sin(t * 0.7)
-        if R_in > rc + 1:
-            grad = cairo.RadialGradient(cx, cy, rc, cx, cy, R_in)
-            grad.add_color_stop_rgba(0.0, 0.34, 0.29, 0.62, 0.20 + 0.06 * glow)
-            grad.add_color_stop_rgba(0.60, 0.30, 0.26, 0.55, 0.09 + 0.03 * glow)
-            grad.add_color_stop_rgba(1.0, 0.095, 0.09, 0.16, 0.0)
-            cr.set_source(grad)
-            cr.arc(cx, cy, R_in, 0, 2 * math.pi)
-            cr.fill()
         for r, items in rings:
             for idx, ang in items:
                 pos[idx] = (cx + r * math.cos(ang), cy + r * math.sin(ang), ang, r)
+        offs = ctx.get("offs") or {}
+        adj = {i: (v[0] + offs.get(i, (0.0, 0.0))[0], v[1] + offs.get(i, (0.0, 0.0))[1])
+               for i, v in pos.items()}
 
-        # ---- линии от центра к узлам ----
+        # ---- линии от центра к узлам (конец линии идёт за перетаскиваемым узлом) ----
         for idx, (x, y, ang, r) in pos.items():
-            ux, uy = math.cos(ang), math.sin(ang)
+            ax, ay = adj[idx]
+            dxn, dyn = ax - cx, ay - cy
+            distn = math.hypot(dxn, dyn) or 1.0
+            ux, uy = dxn / distn, dyn / distn
             tm = tmembers.get(subs[idx].get("name")) or {}
             conns = int(tm.get("conns") or 0)
             nbytes = int(tm.get("bytes") or 0)
@@ -870,7 +958,7 @@ class PoolCanvas(Gtk.DrawingArea):
                 lw = 1.3
                 col = (0.45, 0.40, 0.75, 0.16)
             p0 = (cx + rc * ux, cy + rc * uy)
-            p3 = (x - Rpx * 1.05 * ux, y - Rpx * 1.05 * uy)
+            p3 = (ax - Rpx * 1.05 * ux, ay - Rpx * 1.05 * uy)
             perp = (-uy, ux)
             dx, dy = p3[0] - p0[0], p3[1] - p0[1]
             dist = math.hypot(dx, dy)
@@ -898,6 +986,8 @@ class PoolCanvas(Gtk.DrawingArea):
             if idx not in pos:
                 continue
             x, y, ang, r = pos[idx]
+            self._node_hits.append((idx, x, y, Rpx))
+            x, y = adj[idx]
             inf = infos1[idx]
             name = inf["name"]
             is_champ = name == champ_name
@@ -961,8 +1051,44 @@ class PoolCanvas(Gtk.DrawingArea):
                 else:
                     cr.move_to(x - sw_ / 2, y - Rpx - 24 * ks)
                 cr.show_text("★ чемпион")
+            # бейджи умных целей (как в списке)
+            bws = by_member.get(name) or []
+            if detail >= 2 and bws:
+                has_chip = bool(inf["node_w1"] and inf["enabled"] and inf["alive"] is not False)
+                has_addr = bool(detail >= 3 and inf["server"])
+                for r_b, (tn, tip, tw1) in enumerate(bws[:2]):
+                    tw = tw1 * ks
+                    if abs(uy) > 0.5:
+                        if uy > 0:
+                            ty0 = y + Rpx + 14 * ks
+                            if has_chip:
+                                ty0 += 17 * ks
+                            if has_addr:
+                                ty0 += 12 * ks
+                            ty = ty0 + r_b * 16 * ks
+                        else:
+                            top = y - Rpx - 14.5 * ks
+                            if has_chip:
+                                top -= 17 * ks
+                            if has_addr:
+                                top -= 11.5 * ks
+                            ty = top - (r_b + 1) * 16 * ks
+                        tx = x - tw / 2
+                    else:
+                        left = ux < 0
+                        ty = y + 31 * ks + r_b * 16 * ks
+                        tx = (x - Rpx - 6 * ks - tw) if left else (x + Rpx + 6 * ks)
+                    self._round_rect(cr, tx, ty, tw, 13 * ks, 5 * ks)
+                    cr.set_source_rgba(0.25, 0.55, 0.45, 0.75)
+                    cr.fill()
+                    cr.set_source_rgba(0.92, 0.97, 0.95, 1)
+                    cr.set_font_size(9.5 * ks)
+                    cr.move_to(tx + 6 * ks, ty + 10 * ks)
+                    cr.show_text(tn)
+                    self._hits.append((tx, ty, tw, 15 * ks, tip))
+                    label_boxes.append((tx, ty, tx + tw, ty + 13 * ks, "badge:" + tn))
 
-        # ---- внешний круг «Интернет» + линия от чемпиона ----
+        # ---- внешний круг «Интернет» (без линии чемпиона) ----
         pulse = 0.5 + 0.5 * math.sin(t * 0.9)
         cr.set_source_rgba(0.45, 0.62, 0.90, 0.35 + 0.20 * pulse)
         cr.set_line_width(max(1.0, (1.3 + 0.5 * pulse) * ks))
@@ -974,28 +1100,48 @@ class PoolCanvas(Gtk.DrawingArea):
         itw = cr.text_extents("Интернет")[2]
         cr.move_to(cx - itw / 2, cy - R_net - 5 * ks)
         cr.show_text("Интернет")
+        # ---- линии соединения умных нод подписок с кругом «Интернет» ----
         for idx, (x, y, ang, r) in pos.items():
-            if subs[idx].get("name") != champ_name:
+            nm = subs[idx].get("name")
+            if not (by_member.get(nm) or []):
                 continue
-            ux, uy = math.cos(ang), math.sin(ang)
-            p0 = (x + Rpx * ux, y + Rpx * uy)
+            ax, ay = adj[idx]
+            dxn, dyn = ax - cx, ay - cy
+            distn = math.hypot(dxn, dyn) or 1.0
+            ux, uy = dxn / distn, dyn / distn
+            tm = tmembers.get(nm) or {}
+            conns = int(tm.get("conns") or 0)
+            p0 = (ax + Rpx * ux, ay + Rpx * uy)
             p3 = (cx + R_net * ux, cy + R_net * uy)
             perp = (-uy, ux)
             dx, dy = p3[0] - p0[0], p3[1] - p0[1]
-            off = 0.12 * math.hypot(dx, dy)
+            off = 0.10 * math.hypot(dx, dy)
             c1 = (p0[0] + dx * 0.35 + perp[0] * off, p0[1] + dy * 0.35 + perp[1] * off)
             c2 = (p0[0] + dx * 0.7 + perp[0] * off, p0[1] + dy * 0.7 + perp[1] * off)
-            cr.set_source_rgba(0.45, 0.62, 0.90, 0.55)
-            cr.set_line_width(max(1.0, 1.6 * ks))
+            cr.set_source_rgba(0.42, 0.82, 0.62, 0.50 if conns == 0 else 0.75)
+            cr.set_line_width(max(0.9, (1.2 + (0.6 if conns else 0.0)) * ks))
             cr.move_to(*p0)
             cr.curve_to(c1[0], c1[1], c2[0], c2[1], p3[0], p3[1])
             cr.stroke()
-            for kk in range(4):
-                ph = (t * 0.7 + kk * 0.25) % 1.0
+            ndots = 2 if conns == 0 else min(5, 2 + conns)
+            spd = 0.30 if conns == 0 else 0.75
+            for kk in range(ndots):
+                ph = (t * spd + kk / ndots) % 1.0
                 px, py = self._bez(p0, c1, c2, p3, ph)
-                cr.set_source_rgba(0.55, 0.80, 1.0, 0.85 * (1 - abs(ph - 0.5)))
-                cr.arc(px, py, 2.2 * max(0.6, min(1.0, ks)) * 1.0, 0, 2 * math.pi)
+                cr.set_source_rgba(0.60, 0.95, 0.75, (0.55 if conns == 0 else 0.90) * (1 - abs(ph - 0.5)))
+                cr.arc(px, py, 2.1 * max(0.6, min(1.0, ks)), 0, 2 * math.pi)
                 cr.fill()
+        # ---- снаружи круга: лёгкие расходящиеся волны, уходящие в фон (анимация) ----
+        max_out = max(math.hypot(cx, cy), math.hypot(W - cx, cy), math.hypot(cx, H - cy), math.hypot(W - cx, H - cy))
+        for i in range(3):
+            ph = (t * 0.20 + i / 3.0) % 1.0
+            rr = R_net + ph * (max_out - R_net) * 0.98
+            al = ((1.0 - ph) ** 1.7) * 0.30
+            if rr > R_net + 1 and al > 0.005:
+                cr.set_source_rgba(0.40, 0.50, 0.88, al)
+                cr.set_line_width(max(0.8, (1.3 - ph) * 1.7 * ks))
+                cr.arc(cx, cy, rr, 0, 2 * math.pi)
+                cr.stroke()
         # ---- скорость и объём трафика в углу (снаружи круга) ----
         if traffic:
             total_b = sum(int(v.get("bytes") or 0) for v in tmembers.values())
@@ -1078,7 +1224,7 @@ class SettingsWindow(Gtk.Window):
     def _anim_tick(self):
         """Плавная анимация канвы (~16 к/с) независимо от опроса API."""
         try:
-            if self.nb.get_current_page() == 0:
+            if self.nb.get_current_page() == 0 and not getattr(self.app, "lite_mode", False):
                 self.canvas.queue_draw()
         except Exception:
             pass
@@ -1107,9 +1253,25 @@ class SettingsWindow(Gtk.Window):
         self.btn_anim_ring.connect("toggled", self._on_anim_toggle, "ring")
         topbar.pack_start(self.btn_anim_ring, False, False, 0)
         topbar.set_halign(Gtk.Align.START)
+        self.anim_topbar = topbar
         box.pack_start(topbar, False, False, 0)
         self.canvas = PoolCanvas(self.app)
-        box.pack_start(self.canvas, True, True, 0)
+        # текстовый обзор для слабых ПК (lite_mode): без анимации, просто таблица
+        self.lite_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.lite_label = Gtk.Label(label="")
+        self.lite_label.set_xalign(0)
+        self.lite_label.set_yalign(0)
+        self.lite_label.set_use_markup(True)
+        self.lite_label.set_line_wrap(True)
+        self.lite_label.set_selectable(True)
+        sw_lite = Gtk.ScrolledWindow()
+        sw_lite.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sw_lite.add(self.lite_label)
+        self.lite_box.pack_start(sw_lite, True, True, 0)
+        self.ov_stack = Gtk.Stack()
+        self.ov_stack.add_named(self.canvas, "anim")
+        self.ov_stack.add_named(self.lite_box, "lite")
+        box.pack_start(self.ov_stack, True, True, 0)
 
         self.lbl_svc = Gtk.Label(label="")
         self.lbl_svc.set_xalign(0)
@@ -1599,11 +1761,18 @@ class SettingsWindow(Gtk.Window):
         top.pack_start(self.spin_smart_port, False, False, 0)
         box.pack_start(top, False, False, 0)
 
+        smart_state_row = Gtk.Box(spacing=6)
         self.lbl_smart_state = Gtk.Label(label="")
         self.lbl_smart_state.set_xalign(0)
         self.lbl_smart_state.set_line_wrap(True)
         self.lbl_smart_state.set_max_width_chars(60)
-        box.pack_start(self.lbl_smart_state, False, False, 0)
+        smart_state_row.pack_start(self.lbl_smart_state, True, True, 0)
+        self.btn_smart_gear = Gtk.Button(label="⚙")
+        self.btn_smart_gear.get_style_context().add_class("stat-chip")
+        self.btn_smart_gear.set_tooltip_text(self.t("настройки: лимит истории и логов (размер истории)"))
+        self.btn_smart_gear.connect("clicked", self._on_goto_history)
+        smart_state_row.pack_start(self.btn_smart_gear, False, False, 0)
+        box.pack_start(smart_state_row, False, False, 0)
 
         byp = Gtk.Box(spacing=6)
         byp.pack_start(Gtk.Label(label="Исключения (напрямую):"), False, False, 0)
@@ -1770,8 +1939,19 @@ class SettingsWindow(Gtk.Window):
         self.spin_tray_period.set_range(1, 720)
         self.spin_tray_refresh = Gtk.SpinButton()
         self.spin_tray_refresh.set_range(2, 600)
+        self.spin_hist_mb = Gtk.SpinButton()
+        self.spin_hist_mb.set_range(0, 1000000)
+        self.spin_hist_mb.set_increments(50, 500)
+        self.spin_logs_mb = Gtk.SpinButton()
+        self.spin_logs_mb.set_range(0, 100000)
+        self.spin_logs_mb.set_increments(5, 50)
+        self.chk_lite = Gtk.CheckButton(label="Текстовый режим обзора (без анимации)")
+        self.lbl_storage = Gtk.Label(label="")
+        self.lbl_storage.set_xalign(0)
+        self.lbl_storage.set_line_wrap(True)
         b_save_app = Gtk.Button(label="Сохранить настройки")
         b_save_app.connect("clicked", self._on_save_app)
+        self._item_hist = mk_item("Лимит истории, МБ (0 — без лимита):", self.spin_hist_mb)
         self._items_a = [
             mk_item("Умный: интервал, с:", self.spin_smart_int),
             mk_item("Топ-K кандидатов:", self.spin_smart_topk),
@@ -1780,10 +1960,14 @@ class SettingsWindow(Gtk.Window):
             (None, self.chk_notify),
             (None, self.chk_autostart),
             (None, self.chk_supervisor),
+            (None, self.chk_lite),
             (None, lbl_blk),
         ] + [(None, cb) for cb in self.blk_checks.values()] + [
             mk_item("Период статистики, ч:", self.spin_tray_period),
             mk_item("Обновление статистики, с:", self.spin_tray_refresh),
+            self._item_hist,
+            mk_item("Лимит логов, МБ (0 — без лимита):", self.spin_logs_mb),
+            (None, self.lbl_storage),
             (None, b_save_app),
         ]
         frame_a.add(self.grid_a)
@@ -1805,6 +1989,12 @@ class SettingsWindow(Gtk.Window):
             (self.combo_lang, "Язык интерфейса NekoPool (трей и веб-панель)."),
             (self.chk_notify, "Показывать уведомления о событиях пула (смена чемпиона, падения сервисов и т.п.)."),
             (self.chk_autostart, "Запускать трей NekoPool автоматически при входе в систему."),
+            (self.chk_lite, "Облегчённый режим для слабых ПК: вместо анимации — текстовая таблица подписок, "
+                            "статусов, активных нод и умных целей. Анимация канвы отключается."),
+            (self.spin_hist_mb, "Максимальный размер истории (history.db), МБ. При превышении старые записи "
+                                "удаляются. 0 — без ограничения."),
+            (self.spin_logs_mb, "Максимальный размер каждого *.log пула, МБ. При превышении старые записи "
+                                "замещаются новыми (файл подрезается). 0 — без ограничения."),
             (self.chk_supervisor, "Трей сам запускает и держит proxy-pool-manager, если служба proxy-pool.service не используется."),
         ):
             w.set_tooltip_text(self.t(tip))
@@ -1895,7 +2085,9 @@ class SettingsWindow(Gtk.Window):
         self._update_smart()
         self._update_settings_fields()
         self._update_stats()
-        self.canvas.queue_draw()
+        self._render_lite_text()
+        if not getattr(self.app, "lite_mode", False):
+            self.canvas.queue_draw()
         apply_lang_tree(self, self.lang)
 
     def _update_subs(self):
@@ -2061,6 +2253,142 @@ class SettingsWindow(Gtk.Window):
         self.app.sites_period = pid
         self.app.refresh_now()
 
+    def _on_goto_history(self, *_):
+        """Шестерёнка у «соединений»: открыть Настройки и подсветить лимит истории."""
+        self.nb.set_current_page(4)
+        self._flash_hist_tick = 0
+        self._flash_history_step()
+
+    def _flash_history_step(self):
+        """Мигание строки «Лимит истории, МБ» (12 шагов × 260 мс)."""
+        n = getattr(self, "_flash_hist_tick", 0)
+        widgets = [self._item_hist[0], self.spin_hist_mb]
+        if n >= 12:
+            for w in widgets:
+                w.get_style_context().remove_class("flash-on")
+            self._flash_hist_tick = 0
+            return False
+        on = (n % 2) == 0
+        for w in widgets:
+            sc = w.get_style_context()
+            if on:
+                sc.add_class("flash-on")
+            else:
+                sc.remove_class("flash-on")
+        self._flash_hist_tick = n + 1
+        GLib.timeout_add(260, self._flash_history_step)
+        return False
+
+    @staticmethod
+    def _fmt_bytes(n) -> str:
+        """Байты → «960 МБ» / «1.02 ГБ»."""
+        try:
+            v = float(n or 0)
+        except (TypeError, ValueError):
+            v = 0.0
+        if v >= 1024 ** 3:
+            return f"{v / 1024 ** 3:.2f} ГБ"
+        if v >= 1024 ** 2:
+            return f"{v / 1024 ** 2:.0f} МБ"
+        if v >= 1024:
+            return f"{v / 1024:.0f} КБ"
+        return f"{v:.0f} Б"
+
+    def _update_storage_info(self, st):
+        """Строка «История: 960 МБ (лимит …) · логи: …» — обновляем нечасто (каждые ~15 с или при сдвиге >5 МБ)."""
+        storage = st.get("storage") or {}
+        db_b = int(storage.get("db_bytes") or 0)
+        logs_b = int(storage.get("logs_bytes") or 0)
+        now = time.time()
+        prev = getattr(self, "_storage_prev", None)
+        if prev is not None and (now - prev[2] < 15
+                                 and abs(db_b - prev[0]) < 5 * 1048576
+                                 and abs(logs_b - prev[1]) < 2 * 1048576):
+            return
+        self._storage_prev = (db_b, logs_b, now)
+        settings = st.get("settings") or {}
+        hl = int(settings.get("history_max_mb") or 0)
+        ll = int(settings.get("logs_max_mb") or 0)
+        lim_db = f"лимит {hl} МБ" if hl else "без лимита"
+        lim_lg = f"лимит {ll} МБ/файл" if ll else "без лимита"
+        self.lbl_storage.set_markup(
+            f"<b>История (БД):</b> {self._fmt_bytes(db_b)} · {lim_db}   ·   "
+            f"<b>логи пула:</b> {self._fmt_bytes(logs_b)} · {lim_lg}")
+
+    def _apply_lite_mode(self, lite: bool):
+        """Включить/выключить облегчённый текстовый обзор (без анимации)."""
+        lite = bool(lite)
+        if getattr(self.app, "lite_mode", False) != lite:
+            self.app.lite_mode = lite
+        if getattr(self, "_lite_shown", None) == lite:
+            return
+        self._lite_shown = lite
+        if lite:
+            self.ov_stack.set_visible_child_name("lite")
+            self.anim_topbar.hide()
+            self._render_lite_text()
+        else:
+            self.ov_stack.set_visible_child_name("anim")
+            self.anim_topbar.show_all()
+
+    def _render_lite_text(self):
+        """Текстовая таблица вместо анимации: подписки, статусы, активные ноды, умные цели."""
+        if not getattr(self.app, "lite_mode", False):
+            return
+        app = self.app
+        st = app.state or {}
+        status = app.status or {}
+        smart = app.smart or {}
+        cur = app.current or {}
+        subs = st.get("subscriptions") or []
+        mstate = {m.get("member"): m for m in (status.get("members") or [])}
+        champ = status.get("champion") or {}
+        esc = GLib.markup_escape_text
+        svc = (st.get("service") or {}).get("state") or "?"
+        port = (st.get("pool") or {}).get("front_port")
+        lines = ["<b>Обзор · текстовый режим (анимация отключена)</b>",
+                 f"сервис: {esc(str(svc))} · вход: 127.0.0.1:{esc(str(port))} · подписок: {len(subs)}"]
+        if champ:
+            lines.append(f"чемпион: <b>{esc(str(champ.get('name')))}</b> · {esc(str(champ.get('ms')))} ms")
+        lines.append("")
+        lines.append("<span font_family='monospace'><b>подписка         статус        активная нода         умные цели</b>")
+        targets = smart.get("targets") or []
+        for sb in subs:
+            nm = str(sb.get("name") or "")
+            if not sb.get("enabled"):
+                lines.append(f"{esc(nm):<17} выключена")
+                continue
+            m = mstate.get(nm) or {}
+            if m.get("ok") is None:
+                stat = "нет проверок"
+            elif m.get("ok"):
+                stat = f"✓ {m.get('latency_ms') if m.get('latency_ms') is not None else '?'} ms"
+            else:
+                stat = "✗ не отвечает"
+            ci = cur.get(nm) or {}
+            node = str(ci.get("node") or "—")
+            if len(node) > 20:
+                node = node[:19] + "…"
+            tg = [t for t in targets if t.get("assign_member") == nm]
+            tg_txt = ", ".join(str(t.get("name")) + (f" {t.get('assign_ms')}ms" if t.get("assign_ms") is not None else "")
+                               for t in tg)
+            lines.append(f"{esc(nm):<17} {esc(stat):<13} {esc(node):<21} {esc(tg_txt)}")
+        lines.append("</span>")
+        tr = smart.get("traffic") or {}
+        if tr:
+            tbv = sum(int(v.get("bytes") or 0) for v in (tr.get("members") or {}).values())
+            ws = float(tr.get("window_s") or 20)
+            lines.append("")
+            lines.append(f"трафик за {ws:.0f} с: {self._fmt_bytes(tbv)} · ≈ {PoolCanvas._fmt_speed(tbv / ws if ws else 0)}"
+                         f" · соединений: {int(tr.get('active') or 0)}")
+        if targets:
+            lines.append("")
+            lines.append("<b>Умные цели:</b>")
+            for t in targets:
+                lines.append("  " + esc(str(t.get("name"))) + f" → {esc(str(t.get('assign_member')))}:{esc(str(t.get('assign_node') or ''))}"
+                             + (f" ({t.get('assign_ms')} ms)" if t.get("assign_ms") is not None else ""))
+        self.lite_label.set_markup("\n".join(lines))
+
     def _update_settings_fields(self):
         st = self.app.state or {}
         settings = st.get("settings") or {}
@@ -2095,6 +2423,14 @@ class SettingsWindow(Gtk.Window):
             self.chk_notify.set_active(bool(settings.get("notifications")))
         if not self.chk_autostart.has_focus():
             self.chk_autostart.set_active(bool(settings.get("autostart")))
+        if not self.spin_hist_mb.has_focus():
+            self.spin_hist_mb.set_value(int(settings.get("history_max_mb") or 0))
+        if not self.spin_logs_mb.has_focus():
+            self.spin_logs_mb.set_value(int(settings.get("logs_max_mb") or 0))
+        if not self.chk_lite.has_focus():
+            self.chk_lite.set_active(bool(settings.get("lite_mode")))
+        self._update_storage_info(st)
+        self._apply_lite_mode(bool(settings.get("lite_mode")))
         if not self.chk_supervisor.has_focus():
             self.chk_supervisor.set_active(bool(settings.get("supervisor_enabled")))
         mode = settings.get("anim_mode") or "list"
@@ -2412,6 +2748,9 @@ class SettingsWindow(Gtk.Window):
             "tray_stats_blocks": ",".join(k for k, cb in self.blk_checks.items() if cb.get_active()),
             "tray_period_hours": int(self.spin_tray_period.get_value()),
             "tray_refresh_sec": int(self.spin_tray_refresh.get_value()),
+            "history_max_mb": int(self.spin_hist_mb.get_value()),
+            "logs_max_mb": int(self.spin_logs_mb.get_value()),
+            "lite_mode": bool(self.chk_lite.get_active()),
         }
         self._apply_autostart(payload["autostart"])
         self._pending_lang = payload["language"]
@@ -2463,6 +2802,7 @@ class TrayApp:
         self.stats_ts = 0.0
         self.period = None
         self.anim_mode = "list"
+        self.lite_mode = False
         self.sites_period = "all"
         self.lang = "ru"
         self.last_error = None

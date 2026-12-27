@@ -445,6 +445,17 @@ loaders.control = async () => {
     $('#ctl-smart-port').addEventListener('change', () => ctlAct(
       put('/api/control/settings', {smart_port: parseInt($('#ctl-smart-port').value, 10)}),
       'порт smart-фронта сохранён'));
+    const histGear = $('#ctl-hist-gear');
+    if (histGear) histGear.addEventListener('click', () => {
+      const box = $('#ctl-hist-mb');
+      if (!box) return;
+      box.scrollIntoView({behavior: 'smooth', block: 'center'});
+      box.focus({preventScroll: true});
+      box.classList.remove('flash');
+      void box.offsetWidth;          // перезапуск анимации
+      box.classList.add('flash');
+      setTimeout(() => box.classList.remove('flash'), 3400);
+    });
     $('#ctl-target-add').addEventListener('click', () => ctlAct(async () => {
       await api('/api/smart/targets', {method: 'POST', body: JSON.stringify({
         name: $('#ctl-target-name').value.trim().toLowerCase(), url: $('#ctl-target-url').value.trim()})});
@@ -470,6 +481,8 @@ loaders.control = async () => {
         language: newLang,
         notifications: $('#ctl-notify').checked,
         supervisor_enabled: $('#ctl-supervisor').checked,
+        history_max_mb: parseInt($('#ctl-hist-mb').value || '0', 10) || 0,
+        logs_max_mb: parseInt($('#ctl-logs-mb').value || '0', 10) || 0,
       })});
       applyDomLang(newLang);
     }, 'настройки сохранены'));
@@ -580,12 +593,24 @@ loaders.control = async () => {
     for (const [id, v] of [['#ctl-hiddify', settings.hiddify_bin], ['#ctl-smart-int', settings.smart_interval_sec],
                            ['#ctl-smart-topk', settings.smart_top_k], ['#ctl-threshold', settings.auto_site_threshold],
                            ['#ctl-check-int', pool.check_interval_sec], ['#ctl-check-to', pool.check_timeout_sec],
-                           ['#ctl-check-url', pool.check_url], ['#ctl-svc-int', pool.service_check_interval_sec]]) {
+                           ['#ctl-check-url', pool.check_url], ['#ctl-svc-int', pool.service_check_interval_sec],
+                           ['#ctl-hist-mb', settings.history_max_mb ?? 0], ['#ctl-logs-mb', settings.logs_max_mb ?? 0]]) {
       setIfClean($(id), v ?? '');
     }
     setIfClean($('#ctl-lang'), settings.language || 'ru');
     setCheckedIfClean($('#ctl-notify'), settings.notifications);
     setCheckedIfClean($('#ctl-supervisor'), settings.supervisor_enabled);
+    {
+      const stor = st.storage || {};
+      const fmtB = n => n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' ГБ'
+        : n >= 1048576 ? Math.round(n / 1048576) + ' МБ'
+        : n >= 1024 ? Math.round(n / 1024) + ' КБ' : Math.round(n || 0) + ' Б';
+      const sh = parseInt(settings.history_max_mb || 0, 10) || 0;
+      const sl = parseInt(settings.logs_max_mb || 0, 10) || 0;
+      $('#ctl-storage-info').textContent =
+        `история: ${fmtB(stor.db_bytes || 0)}${sh ? ' (лимит ' + sh + ' МБ)' : ' (без лимита)'}` +
+        ` · логи: ${fmtB(stor.logs_bytes || 0)}${sl ? ' (лимит ' + sl + ' МБ/файл)' : ' (без лимита)'}`;
+    }
     ctlBind();
   } catch (e) { ctlMsg('ошибка: ' + e.message); }
 };

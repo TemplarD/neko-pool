@@ -131,6 +131,10 @@ def save_settings(updates: dict) -> dict:
         raise ControlError("language: ru | en")
     if cur.get("anim_mode") not in ("list", "ring"):
         raise ControlError("anim_mode: list | ring")
+    if not (0 <= int(cur.get("history_max_mb") or 0) <= 1000000):
+        raise ControlError("history_max_mb должен быть 0..1000000 (0 — без лимита)")
+    if not (0 <= int(cur.get("logs_max_mb") or 0) <= 100000):
+        raise ControlError("logs_max_mb должен быть 0..100000 (0 — без лимита)")
     _write_json_atomic(config.settings_file(), cur)
     return cur
 
@@ -630,4 +634,14 @@ def snapshot() -> dict:
         "hiddify": {"detected": detect_hiddify(), "run": hiddify_path_for_run(),
                     "configured": settings().get("hiddify_bin") or ""},
         "service": {"unit": "proxy-pool", "state": pool_service_state()},
+        "storage": _storage_info(),
     }
+
+
+def _storage_info() -> dict:
+    """Размер истории (БД) и логов для панели настроек."""
+    try:
+        from . import db as _db
+        return _db.storage_info()
+    except Exception:
+        return {"db_bytes": 0, "logs_bytes": 0}
