@@ -99,7 +99,7 @@ class PoolSupervisor(threading.Thread):
     def __init__(self, poll: float = 1.0):
         super().__init__(name="pool-supervisor", daemon=True)
         self.poll = poll
-        self._stop = threading.Event()
+        self._stop_evt = threading.Event()
         self._members: dict[str, _Member] = {}
         self._core = ""
         self._front_sock: socket.socket | None = None
@@ -271,7 +271,7 @@ class PoolSupervisor(threading.Thread):
             return
         self._front_sock = srv
         _log(f"front: слушает 127.0.0.1:{port}")
-        while not self._stop.is_set():
+        while not self._stop_evt.is_set():
             try:
                 conn, _ = srv.accept()
             except OSError:
@@ -339,16 +339,16 @@ class PoolSupervisor(threading.Thread):
 
     def run(self) -> None:
         _log("supervisor: старт")
-        while not self._stop.is_set():
+        while not self._stop_evt.is_set():
             try:
                 self._run_cycle()
             except Exception as e:  # noqa
                 _log(f"supervisor error: {e}")
-            self._stop.wait(self.poll)
+            self._stop_evt.wait(self.poll)
 
     def _run_cycle(self) -> None:
         if not self._reload():
-            self._stop.wait(5)
+            self._stop_evt.wait(5)
             return
         pool = control.load_pool()
         interval = float(pool.get("check_interval_sec") or 30)
@@ -388,11 +388,11 @@ class PoolSupervisor(threading.Thread):
         _log(f"check: {status}")
         # сон до следующей проверки (шагами, чтобы реагировать на stop)
         deadline = time.time() + interval
-        while time.time() < deadline and not self._stop.is_set():
-            self._stop.wait(min(1.0, max(0.1, deadline - time.time())))
+        while time.time() < deadline and not self._stop_evt.is_set():
+            self._stop_evt.wait(min(1.0, max(0.1, deadline - time.time())))
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_evt.set()
         if self._front_sock is not None:
             try:
                 self._front_sock.close()

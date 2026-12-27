@@ -76,7 +76,7 @@ class SmartFront(threading.Thread):
         self.db_path = db_path
         self.hits = hits or smart.HitCounter()
         self._routes_fn = routes_fn
-        self._stop = threading.Event()
+        self._stop_evt = threading.Event()
         self._srv: socket.socket | None = None
         self._lock = threading.Lock()
         self._routes_cache: tuple[float, list] = (0.0, [])
@@ -146,7 +146,7 @@ class SmartFront(threading.Thread):
             return
         self._srv = srv
         self.bound.set()
-        while not self._stop.is_set():
+        while not self._stop_evt.is_set():
             try:
                 conn, _ = srv.accept()
             except OSError:
@@ -160,7 +160,7 @@ class SmartFront(threading.Thread):
             pass
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_evt.set()
         if self._srv is not None:
             try:
                 self._srv.close()

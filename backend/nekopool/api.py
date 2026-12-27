@@ -135,6 +135,14 @@ def create_app() -> FastAPI:
             return _safe(_supervisor_action, action)
         return _control(control.pool_service, action)
 
+    @app.get("/api/control/pool-unit")
+    def control_pool_unit_info():
+        return _safe(control.pool_unit_info)
+
+    @app.post("/api/control/pool-unit")
+    def control_pool_unit(payload: dict = Body(...)):
+        return _control(control.pool_unit, payload.get("action", ""))
+
     def _supervisor_action(action: str):
         """Управление встроенным супервизором (Windows / NEKOPOOL_SUPERVISOR=1)."""
         from .pool_supervisor import PoolSupervisor

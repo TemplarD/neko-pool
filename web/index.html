@@ -199,11 +199,18 @@
       <span id="ctl-storage-info" class="hint"></span>
       <button id="ctl-save">Сохранить настройки</button>
     </div>
+    <h3>Служба пула (systemd --user)</h3>
+    <div class="filters">
+      <span id="ctl-unit-state" class="hint"></span>
+      <button id="ctl-unit-install" title="Создать systemd-юнит службы пула (~/.config/systemd/user/proxy-pool.service), включить автозапуск и запустить.">Установить службу</button>
+      <button id="ctl-unit-remove" title="Остановить службу, отключить автозапуск и удалить её юнит.">Удалить службу</button>
+      <label><input type="checkbox" id="ctl-unit-enabled" title="Включать службу пула при входе и запускать сейчас / выключить и остановить."> включена (автозапуск)</label>
+    </div>
     <pre id="ctl-msg" class="card"></pre>
   </section>
 </main>
 
-<footer>neko-pool v0.3.9 · пульт управления · <span id="foot-status"></span></footer>
+<footer>neko-pool v0.4.0 · пульт управления · <span id="foot-status"></span></footer>
 <script src="app.js"></script>
 </body>
 </html>

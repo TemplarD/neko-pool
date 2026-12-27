@@ -608,6 +608,123 @@ def pool_applied(unit: str = "proxy-pool") -> bool | None:
         return None
 
 
+# ---------- служба пула: установка / удаление / вкл-выкл systemd --user юнита ----------
+
+POOL_UNIT = "proxy-pool"
+
+
+def _user_unit_dir() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "systemd" / "user"
+
+
+def pool_unit_path(unit: str = POOL_UNIT) -> Path:
+    """Путь к юзер-юниту службы пула (~/.config/systemd/user/proxy-pool.service)."""
+    return _user_unit_dir() / f"{unit}.service"
+
+
+def _pool_manager_cmd() -> str:
+    """Команда запуска менеджера пула (proxy-pool-manager); пусто — не найден."""
+    cand = shutil.which("proxy-pool-manager")
+    if not cand:
+        p = Path.home() / ".local" / "bin" / "proxy-pool-manager"
+        if p.exists():
+            cand = str(p)
+    if not cand:
+        return ""
+    home = str(Path.home())
+    shown = cand.replace(home, "%h", 1) if cand.startswith(home + "/") else cand
+    return f"/usr/bin/env python3 {shown}"
+
+
+def _unit_enabled_fs(unit: str = POOL_UNIT) -> bool:
+    """Включён ли юнит (симлинк в *.wants) — без запуска systemctl."""
+    d = _user_unit_dir()
+    for sub in ("default.target.wants", "multi-user.target.wants", "graphical-session.target.wants",
+                "basic.target.wants"):
+        try:
+            if (d / sub / f"{unit}.service").exists():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def pool_unit_info(unit: str = POOL_UNIT) -> dict:
+    """Состояние службы пула: установлена / включена (автозапуск) / активна."""
+    p = pool_unit_path(unit)
+    inst = p.exists()
+    try:
+        port = int((load_pool() or {}).get("front_port") or 12335)
+    except Exception:
+        port = 12335
+    return {
+        "unit": unit, "path": str(p), "installed": inst,
+        "enabled": _unit_enabled_fs(unit) if inst else False,
+        "active": pool_service_state(unit) if inst else "absent",
+        "manager": _pool_manager_cmd(),
+        "port": port,
+    }
+
+
+def _pool_unit_text(port: int, cmd: str) -> str:
+    return (
+        "[Unit]\n"
+        f"Description=Proxy pool: multi-subscription proxy with auto-failover (front {port})\n"
+        "StartLimitIntervalSec=0\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={cmd}\n"
+        "Restart=always\n"
+        "RestartSec=5\n"
+        "Environment=PYTHONUNBUFFERED=1\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def pool_unit(action: str, unit: str = POOL_UNIT) -> dict:
+    """install | remove | enable | disable — управление службой пула (systemd --user).
+
+    install — создать юнит (если ещё нет), включить автозапуск и запустить;
+    remove — остановить, отключить и удалить юнит; enable/disable — вкл/выкл с запуском/остановкой.
+    """
+    if os.name == "nt":
+        raise ControlError("служба пула — только Linux (systemd --user)")
+    if not shutil.which("systemctl"):
+        raise ControlError("systemctl не найден")
+    p = pool_unit_path(unit)
+    info = pool_unit_info(unit)
+    if action == "install":
+        cmd = info.get("manager") or ""
+        if not cmd:
+            raise ControlError("менеджер пула (proxy-pool-manager) не найден")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(_pool_unit_text(info.get("port") or 12335, cmd), encoding="utf-8")
+        _systemctl("daemon-reload", timeout=15)
+        _systemctl("enable", "--now", unit, timeout=30)
+        return {"ok": True, "action": action, **pool_unit_info(unit)}
+    if action == "remove":
+        _systemctl("disable", "--now", unit, timeout=30)
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+        _systemctl("daemon-reload", timeout=15)
+        return {"ok": True, "action": action, **pool_unit_info(unit)}
+    if action == "enable":
+        if not p.exists():
+            raise ControlError("служба пула не установлена")
+        _systemctl("enable", "--now", unit, timeout=30)
+        return {"ok": True, "action": action, **pool_unit_info(unit)}
+    if action == "disable":
+        if not p.exists():
+            raise ControlError("служба пула не установлена")
+        _systemctl("disable", "--now", unit, timeout=30)
+        return {"ok": True, "action": action, **pool_unit_info(unit)}
+    raise ControlError("action: install | remove | enable | disable")
+
+
 def pool_service(action: str, unit: str = "proxy-pool") -> dict:
     """start | stop | restart юнита proxy-pool. Явное действие пользователя!"""
     if action not in ("start", "stop", "restart"):
@@ -634,6 +751,7 @@ def snapshot() -> dict:
         "hiddify": {"detected": detect_hiddify(), "run": hiddify_path_for_run(),
                     "configured": settings().get("hiddify_bin") or ""},
         "service": {"unit": "proxy-pool", "state": pool_service_state()},
+        "pool_unit": pool_unit_info(),
         "storage": _storage_info(),
     }
 

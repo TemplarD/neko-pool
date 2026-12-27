@@ -492,6 +492,12 @@ loaders.control = async () => {
       $('#ctl-bypass').value = '';
       await saveBypass([...smartBypassList, ...add]);
     };
+    const unitAct = action => ctlAct(post('/api/control/pool-unit', {action}),
+      ({install: 'служба пула установлена и запущена', remove: 'служба пула удалена',
+        enable: 'служба пула включена', disable: 'служба пула выключена'})[action] || 'служба пула: готово');
+    $('#ctl-unit-install').addEventListener('click', () => unitAct('install'));
+    $('#ctl-unit-remove').addEventListener('click', () => unitAct('remove'));
+    $('#ctl-unit-enabled').addEventListener('change', () => unitAct($('#ctl-unit-enabled').checked ? 'enable' : 'disable'));
     $('#ctl-bypass-save').addEventListener('click', addBypassFromInput);
     $('#ctl-bypass').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addBypassFromInput(); } });
     $('#ctl-bypass-edit').addEventListener('click', () => {
@@ -610,6 +616,20 @@ loaders.control = async () => {
       $('#ctl-storage-info').textContent =
         `история: ${fmtB(stor.db_bytes || 0)}${sh ? ' (лимит ' + sh + ' МБ)' : ' (без лимита)'}` +
         ` · логи: ${fmtB(stor.logs_bytes || 0)}${sl ? ' (лимит ' + sl + ' МБ/файл)' : ' (без лимита)'}`;
+    }
+    {
+      const pu = st.pool_unit || {};
+      if ($('#ctl-unit-state')) {
+        const inst = !!pu.installed;
+        const actTxt = pu.active === 'active' ? 'активна' : (pu.active || '—');
+        $('#ctl-unit-state').textContent = 'служба: ' + (inst
+          ? `установлена · автозапуск: ${pu.enabled ? 'да' : 'нет'} · ${actTxt} · ${pu.path || ''}`
+          : 'не установлена');
+        $('#ctl-unit-install').disabled = inst;
+        $('#ctl-unit-remove').disabled = !inst;
+        $('#ctl-unit-enabled').disabled = !inst;
+        if (document.activeElement !== $('#ctl-unit-enabled')) $('#ctl-unit-enabled').checked = !!pu.enabled;
+      }
     }
     ctlBind();
   } catch (e) { ctlMsg('ошибка: ' + e.message); }

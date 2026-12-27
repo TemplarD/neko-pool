@@ -568,13 +568,13 @@ class SmartRunner(threading.Thread):
         self.interval = float(interval or control.settings().get("smart_interval_sec") or 300)
         self.hits = hits or HitCounter()
         self.tick_cb = tick_cb
-        self._stop = threading.Event()
+        self._stop_evt = threading.Event()
         self._wake = threading.Event()
         self._force: set[str] = set()
         self._lock = threading.Lock()
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_evt.set()
         self._wake.set()
 
     def request_pick(self, target: str) -> None:
@@ -619,7 +619,7 @@ class SmartRunner(threading.Thread):
 
     def run(self) -> None:
         last_flush = time.time()
-        while not self._stop.is_set():
+        while not self._stop_evt.is_set():
             try:
                 if self.tick_cb is not None:
                     self.tick_cb()
