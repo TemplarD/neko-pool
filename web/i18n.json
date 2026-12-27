@@ -230,6 +230,13 @@
     "режим анимации: кольцо — вход в центре, подписки вокруг, интернет по внешнему кругу": "animation mode: ring — input in the centre, subscriptions around, internet on the outer circle",
     "режим анимации сохранён": "animation mode saved",
     "Схема:": "Layout:",
-    "кольцевая (вход в центре)": "ring (input in the centre)"
+    "кольцевая (вход в центре)": "ring (input in the centre)",
+    "список": "list",
+    "кольцо": "ring",
+    "обычная схема: вход слева, подписки в ряд": "classic layout: input on the left, subscriptions in a row",
+    "кольцевая схема: вход в центре, подписки по кольцам, интернет — внешний круг": "ring layout: input in the centre, subscriptions in circles, internet on the outer circle",
+    "проверок нет": "no checks yet",
+    "нода": "node",
+    "нода не выбрана": "no node selected"
   }
 }

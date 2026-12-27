@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import cairo  # noqa: E402 — ради RadialGradient (pycairo есть вместе с GTK)
 import json
 import math
 import os
@@ -248,6 +249,18 @@ class PoolCanvas(Gtk.DrawingArea):
         return float(cr.text_extents(text)[2])
 
     @staticmethod
+    def _fmt_speed(bps: float) -> str:
+        """Скорость в Б/с → читаемо (Б/с, КБ/с, МБ/с)."""
+        if bps >= 1024 * 1024:
+            return f"{bps / 1024 / 1024:.2f} МБ/с"
+        if bps >= 1024:
+            return f"{bps / 1024:.1f} КБ/с"
+        return f"{bps:.0f} Б/с"
+
+    def tr_lang(self, text: str) -> str:
+        return tr(getattr(self.app, "lang", "ru"), text)
+
+    @staticmethod
     def _node_col(enabled, alive):
         if not enabled:
             return (0.45, 0.45, 0.5, 0.55)
@@ -350,6 +363,20 @@ class PoolCanvas(Gtk.DrawingArea):
             name_w1 = self._tw(cr, nm, 10.5)
             ping_w1 = self._tw(cr, ping_txt_, 8.5) if ping_txt_ else 0.0
             node_w1 = CH1 + ((4.0 + ping_w1) if ping_txt_ else 0.0)
+            st_txt = ((("✓ в пуле" + (f" · {ms_.get('latency_ms')} ms" if ms_.get("latency_ms") is not None else ""))
+                       if al_ else "✗ не отвечает") if al_ is not None else self.tr_lang("проверок нет"))
+            tip_lines = [f"{nm} — " + (self.tr_lang("включена") if en_ else self.tr_lang("выключена")) + f" · {st_txt}"]
+            if ci_.get("node"):
+                tip_lines.append(self.tr_lang("нода") + f": {ci_.get('node')}")
+                loc = ""
+                if ci_.get("server"):
+                    loc = str(ci_.get("server")) + (f":{ci_.get('port')}" if ci_.get("port") else "")
+                meta = [x for x in (str(ci_.get("country") or ""), str(ci_.get("type") or "")) if x]
+                tail = " · ".join(meta + ([loc] if loc else []))
+                if tail:
+                    tip_lines.append(tail)
+            elif en_:
+                tip_lines.append(self.tr_lang("нода не выбрана"))
             infos1.append({
                 "name": nm, "enabled": en_, "alive": al_, "ci": ci_,
                 "country": country_, "server": srv_, "ping_txt": ping_txt_,
@@ -359,6 +386,7 @@ class PoolCanvas(Gtk.DrawingArea):
                 "addr_w1": self._tw(cr, srv_, 8.3) if srv_ else 0.0,
                 "star_w1": self._tw(cr, "★ чемпион", 9.5) if nm == champ_name else 0.0,
                 "note_w1": self._tw(cr, note_txt, 8.5) if (en_ and al_ is None) else 0.0,
+                "tip": "\n".join(tip_lines),
             })
 
         # цели умного выбора → бейджи (label, tooltip, ширина при k=1)
@@ -438,14 +466,14 @@ class PoolCanvas(Gtk.DrawingArea):
         h1 = _halves(False, False)
         for sn_, sa_ in ((True, True), (True, False), (False, False)):
             h1_ = _halves(sn_, sa_)
-            need_d = k_n * sum(2.0 * h for h in h1_) + 278.0
+            need_d = k_n * sum(2.0 * h for h in h1_) + 348.0
             k_fit = min(k_raw, W / need_d if need_d > 0 else k_raw)
             if (sn_, sa_) != (False, False) and k_fit * k_n < 0.55:
                 continue
             mb_best, need = 0, need_d
             for mb_ in (3, 2, 1):
                 rw = _widest_badge_row_w1(mb_)
-                need_b = max(need_d, k_n * rw + 278.0)
+                need_b = max(need_d, k_n * rw + 348.0)
                 if rw and min(k_raw, W / need_b) * k_n >= 0.48:
                     mb_best = mb_
                     need = need_b
@@ -472,8 +500,10 @@ class PoolCanvas(Gtk.DrawingArea):
         cr.move_to(bx + 12 * k, by + 22 * k)
         cr.show_text("вход :" + str(front))
 
-        x0 = bx + bw + 40 * k
-        x1 = max(x0 + 60 * k, W - 70 * k)
+        # симметричные поля слева/справа (небольшой зазор от бокса входа) →
+        # ряд подписок ровно по центру окна
+        x0 = bx + bw + 6 * k
+        x1 = max(x0 + 60 * k, W - x0)
         yc = max(110 * k, min(H - 102 * k, H * 0.55))
 
         infos = []
@@ -539,18 +569,24 @@ class PoolCanvas(Gtk.DrawingArea):
                     cr.fill()
         if traffic:
             total_b = sum(int(v.get("bytes") or 0) for v in tmembers.values())
+            win_s = float(traffic.get("window_s") or 20)
+            speed = total_b / win_s if win_s > 0 else 0.0
             cr.set_font_size(10 * k)
             cr.set_source_rgba(0.55, 0.80, 0.70, 0.9)
-            tx = W - 300 * k
-            if tx > 260 * k:
+            txt = f"≈ {self._fmt_speed(speed)} · {total_b / 1024:.0f} КБ/{win_s:.0f}с · соед: {int(traffic.get('active') or 0)}"
+            tw_ = self._tw(cr, txt, 10 * k)
+            tx = W - tw_ - 16 * k
+            if tx > 200 * k:
                 cr.move_to(tx, 26 * k)
-                cr.show_text(f"трафик 20с: {total_b / 1024:.0f} КБ · соед: {int(traffic.get('active') or 0)}")
+                cr.show_text(txt)
 
         for idx, (x, y, s) in enumerate(pts):
             inf = infos[idx]
             name = inf["name"]
             is_champ = name == champ_name
             self._draw_node_circle(cr, x, y, R1 * km, inf, is_champ, t, km)
+            hh = max(R1 * km, (inf["name_w"] / 2 if text_ok else 0.0))
+            self._hits.append((x - hh, y - R1 * km, 2 * hh, 2 * R1 * km + (18 * km if text_ok else 0), inf["tip"]))
             if text_ok:
                 cr.set_font_size(10.5 * km)
                 cr.set_source_rgba(0.90, 0.88, 1.0, 0.95 if inf["enabled"] else 0.5)
@@ -689,22 +725,48 @@ class PoolCanvas(Gtk.DrawingArea):
                 used += slot
             if not taken:
                 break
-            shift = (arc_cap - used) / 2.0
-            cur = shift
+            # растягиваем слоты на ВЕСЬ круг (360°), чтобы кольцо было полным,
+            # а не «полумесяцем» (когда узлов меньше ёмкости дуги)
+            scale = arc_cap / used if used > 0 else 1.0
+            cur = 0.0
             items = []
             for i, slot in zip(taken, slots):
-                ang = -math.pi / 2 + (cur + slot / 2.0) / r
+                sl = slot * scale
+                ang = -math.pi / 2 + (cur + sl / 2.0) / r
                 items.append((i, ang))
-                cur += slot
+                cur += sl
             rings.append((r, items))
             for i in taken:
                 remaining.remove(i)
             r += step
         if remaining:
             return None
-        r_last = rings[-1][0] if rings else rc
-        R_net = r_last + max(26.0 * ks, R + 10 * ks + 4)
-        if R_net > R_max:
+
+        # внешний круг «Интернет» должен вместить и узлы, и их подписи
+        need_r = rc
+        for r_j, items in rings:
+            for idx, ang in items:
+                inf = subs_infos[idx]
+                uy = math.sin(ang)
+                if detail == 0:
+                    ext = 0.0
+                elif abs(uy) > 0.5:
+                    if uy > 0:      # подпись снизу от узла
+                        ext = 11.0 + (17.0 if detail >= 2 and inf["node_w1"] else 0.0) \
+                                    + (11.0 if detail >= 3 and inf["server"] else 0.0) + 2.0
+                    else:           # сверху
+                        ext = 4.0 + 10.5 + ((4.0 + 13.0) if detail >= 2 and inf["node_w1"] else 0.0) \
+                                    + ((3.0 + 8.3) if detail >= 3 and inf["server"] else 0.0) + 2.0
+                else:               # вбок
+                    w = inf["name_w1"]
+                    if detail >= 2 and inf["node_w1"]:
+                        w = max(w, inf["node_w1"])
+                    if detail >= 3 and inf["addr_w1"]:
+                        w = max(w, inf["addr_w1"])
+                    ext = 6.0 + w + 2.0
+                need_r = max(need_r, r_j + (R1 + ext) * ks)
+        R_net = need_r + 10.0 * ks
+        if R_net > R_max + 1e-6:
             return None
         return rings, R_net
 
@@ -715,12 +777,9 @@ class PoolCanvas(Gtk.DrawingArea):
         champ_name, front = ctx["champ_name"], ctx["front"]
         n = len(subs)
 
-        self._draw_header(cr, ctx, k_raw)
-
-        top = 58 * k_raw
         cx = W / 2.0
-        cy = top + (H - top) / 2.0
-        R_max = min(W / 2.0 - 6.0, (H - top) / 2.0 - 2.0)
+        cy = H / 2.0
+        R_max = min(W / 2.0, H / 2.0) - 8.0
 
         # ---- подбор масштаба: уменьшаем узлы, пока кольца не влезут ----
         best = None
@@ -781,6 +840,18 @@ class PoolCanvas(Gtk.DrawingArea):
         traffic = ctx["smart"].get("traffic") or {}
         tmembers = traffic.get("members") or {}
         pos: dict = {}
+
+        # мягкое свечение внутри круга интернета: плавно уходит в фон к краю
+        R_in = R_net if best is not None else R_max * 0.6
+        glow = 0.55 + 0.45 * math.sin(t * 0.7)
+        if R_in > rc + 1:
+            grad = cairo.RadialGradient(cx, cy, rc, cx, cy, R_in)
+            grad.add_color_stop_rgba(0.0, 0.34, 0.29, 0.62, 0.20 + 0.06 * glow)
+            grad.add_color_stop_rgba(0.60, 0.30, 0.26, 0.55, 0.09 + 0.03 * glow)
+            grad.add_color_stop_rgba(1.0, 0.095, 0.09, 0.16, 0.0)
+            cr.set_source(grad)
+            cr.arc(cx, cy, R_in, 0, 2 * math.pi)
+            cr.fill()
         for r, items in rings:
             for idx, ang in items:
                 pos[idx] = (cx + r * math.cos(ang), cy + r * math.sin(ang), ang, r)
@@ -832,8 +903,7 @@ class PoolCanvas(Gtk.DrawingArea):
             is_champ = name == champ_name
             ux, uy = math.cos(ang), math.sin(ang)
             self._draw_node_circle(cr, x, y, Rpx, inf, is_champ, t, km)
-            self._hits.append((x - Rpx, y - Rpx, 2 * Rpx, 2 * Rpx,
-                               f"{name}: {subs[idx].get('enabled') and ('вкл' if inf['alive'] else '?')}"))
+            self._hits.append((x - Rpx, y - Rpx, 2 * Rpx, 2 * Rpx, inf["tip"]))
             if detail < 1:
                 continue
             cr.set_source_rgba(0.90, 0.88, 1.0, 0.95 if inf["enabled"] else 0.5)
@@ -893,8 +963,9 @@ class PoolCanvas(Gtk.DrawingArea):
                 cr.show_text("★ чемпион")
 
         # ---- внешний круг «Интернет» + линия от чемпиона ----
-        cr.set_source_rgba(0.45, 0.62, 0.90, 0.42)
-        cr.set_line_width(max(1.0, 1.5 * ks))
+        pulse = 0.5 + 0.5 * math.sin(t * 0.9)
+        cr.set_source_rgba(0.45, 0.62, 0.90, 0.35 + 0.20 * pulse)
+        cr.set_line_width(max(1.0, (1.3 + 0.5 * pulse) * ks))
         cr.arc(cx, cy, R_net, 0, 2 * math.pi)
         cr.stroke()
         cr.set_source_rgba(0.62, 0.70, 0.92, 0.95)
@@ -925,6 +996,19 @@ class PoolCanvas(Gtk.DrawingArea):
                 cr.set_source_rgba(0.55, 0.80, 1.0, 0.85 * (1 - abs(ph - 0.5)))
                 cr.arc(px, py, 2.2 * max(0.6, min(1.0, ks)) * 1.0, 0, 2 * math.pi)
                 cr.fill()
+        # ---- скорость и объём трафика в углу (снаружи круга) ----
+        if traffic:
+            total_b = sum(int(v.get("bytes") or 0) for v in tmembers.values())
+            win_s = float(traffic.get("window_s") or 20)
+            txt = (f"≈ {self._fmt_speed(total_b / win_s if win_s else 0)} · "
+                   f"{total_b / 1024:.0f} КБ/{win_s:.0f}с · соед: {int(traffic.get('active') or 0)}")
+            cr.set_font_size(10 * k_raw)
+            cr.set_source_rgba(0.55, 0.80, 0.70, 0.9)
+            tw_ = self._tw(cr, txt, 10 * k_raw)
+            cr.move_to(W - tw_ - 16 * k_raw, 26 * k_raw)
+            cr.show_text(txt)
+        # заголовок — поверх всего, чтобы читался
+        self._draw_header(cr, ctx, k_raw)
         self._dbg = {"mode": "ring", "W": W, "H": H, "ks": ks, "detail": detail,
                      "rings": [(r, len(it)) for r, it in rings], "R_net": R_net,
                      "cx": cx, "cy": cy, "n": n, "labels": label_boxes}
@@ -948,6 +1032,8 @@ class SettingsWindow(Gtk.Window):
         self._pending_lang = None
         self._pending_lang_ts = 0.0
         self._lang_dirty = False
+        self._pending_anim = None
+        self._pending_anim_ts = 0.0
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         outer.set_border_width(10)
@@ -1005,19 +1091,21 @@ class SettingsWindow(Gtk.Window):
     def _build_tab_overview(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_border_width(8)
-        topbar = Gtk.Box(spacing=8)
+        topbar = Gtk.Box(spacing=6)
         lbl_anim = Gtk.Label(label="Схема:")
         lbl_anim.set_opacity(0.75)
         topbar.pack_start(lbl_anim, False, False, 0)
-        self.sw_anim_ring = Gtk.Switch()
-        self.sw_anim_ring.set_valign(Gtk.Align.CENTER)
-        self.sw_anim_ring.set_tooltip_text(self.t(
-            "режим анимации: кольцо — вход в центре, подписки вокруг, интернет по внешнему кругу"))
-        self.sw_anim_ring.connect("state-set", self._on_anim_mode_switch)
-        topbar.pack_start(self.sw_anim_ring, False, False, 0)
-        self.lbl_anim_ring = Gtk.Label(label="кольцевая (вход в центре)")
-        self.lbl_anim_ring.set_opacity(0.75)
-        topbar.pack_start(self.lbl_anim_ring, False, False, 0)
+        self.btn_anim_list = Gtk.ToggleButton(label=self.t("список"))
+        self.btn_anim_list.get_style_context().add_class("stat-chip")
+        self.btn_anim_list.set_tooltip_text(self.t("обычная схема: вход слева, подписки в ряд"))
+        self.btn_anim_list.connect("toggled", self._on_anim_toggle, "list")
+        topbar.pack_start(self.btn_anim_list, False, False, 0)
+        self.btn_anim_ring = Gtk.ToggleButton(label=self.t("кольцо"))
+        self.btn_anim_ring.get_style_context().add_class("stat-chip")
+        self.btn_anim_ring.set_tooltip_text(self.t(
+            "кольцевая схема: вход в центре, подписки по кольцам, интернет — внешний круг"))
+        self.btn_anim_ring.connect("toggled", self._on_anim_toggle, "ring")
+        topbar.pack_start(self.btn_anim_ring, False, False, 0)
         topbar.set_halign(Gtk.Align.START)
         box.pack_start(topbar, False, False, 0)
         self.canvas = PoolCanvas(self.app)
@@ -2010,6 +2098,11 @@ class SettingsWindow(Gtk.Window):
         if not self.chk_supervisor.has_focus():
             self.chk_supervisor.set_active(bool(settings.get("supervisor_enabled")))
         mode = settings.get("anim_mode") or "list"
+        if getattr(self, "_pending_anim", None):
+            if mode == self._pending_anim or time.time() - getattr(self, "_pending_anim_ts", 0) > 8:
+                self._pending_anim = None
+            else:
+                mode = self._pending_anim      # ждём подтверждения сервера, не откатываем
         if getattr(self.app, "anim_mode", "list") != mode:
             self.app.anim_mode = mode
             try:
@@ -2017,11 +2110,13 @@ class SettingsWindow(Gtk.Window):
             except Exception:
                 pass
         want_ring = mode == "ring"
-        if getattr(self, "sw_anim_ring", None) is not None and \
-                self.sw_anim_ring.get_active() != want_ring and not self.sw_anim_ring.has_focus():
-            self._loading = True
-            self.sw_anim_ring.set_active(want_ring)
-            self._loading = False
+        if getattr(self, "btn_anim_ring", None) is not None:
+            if (self.btn_anim_ring.get_active() != want_ring
+                    or self.btn_anim_list.get_active() == want_ring):
+                self._loading = True
+                self.btn_anim_list.set_active(not want_ring)
+                self.btn_anim_ring.set_active(want_ring)
+                self._loading = False
         blocks = {b.strip() for b in str(settings.get("tray_stats_blocks") or "").split(",")}
         for key, cb in self.blk_checks.items():
             if not cb.has_focus():
@@ -2039,20 +2134,32 @@ class SettingsWindow(Gtk.Window):
                 and self.combo_lang.get_active_text() != lang):
             self.combo_lang.set_active(0 if lang == "ru" else 1)
 
-    def _on_anim_mode_switch(self, sw, state):
+    def _on_anim_toggle(self, btn, mode):
         if getattr(self, "_loading", False):
-            return False
-        mode = "ring" if state else "list"
-        if getattr(self.app, "anim_mode", "list") == mode:
-            return False
+            return
+        cur = getattr(self.app, "anim_mode", "list") or "list"
+        if not btn.get_active():
+            # не даём снять оба переключателя
+            if cur == mode:
+                self._loading = True
+                btn.set_active(True)
+                self._loading = False
+            return
+        if cur == mode:
+            return
+        self._loading = True
+        self.btn_anim_list.set_active(mode == "list")
+        self.btn_anim_ring.set_active(mode == "ring")
+        self._loading = False
         self.app.anim_mode = mode
+        self._pending_anim = mode
+        self._pending_anim_ts = time.time()
         self._bg(lambda: self.app.client.put("/api/control/settings", {"anim_mode": mode}),
                  "режим анимации сохранён")
         try:
             self.canvas.queue_draw()
         except Exception:
             pass
-        return False
 
     # ---------------- действия ----------------
     def _note(self, text, error=False):
