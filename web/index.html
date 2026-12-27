@@ -130,7 +130,6 @@
       <label><input type="checkbox" id="ctl-smart-en"> включён</label>
       <label>порт smart-фронта: <input id="ctl-smart-port" type="number" min="1024" max="65535" style="width:90px"></label>
       <span id="ctl-smart-state" class="hint"></span>
-      <button id="ctl-hist-gear" title="настройки: лимит истории и логов">⚙</button>
     </div>
     <div class="tablewrap"><table id="ctl-targets"><thead><tr>
       <th>Цель</th><th>Тип</th><th>URL</th><th>Лучшая</th><th>Назначено</th><th></th>
@@ -140,7 +139,7 @@
       <input id="ctl-target-url" placeholder="https://example.com/" size="36">
       <button id="ctl-target-add">Добавить цель</button>
     </div>
-    <h3>Частые сайты <span class="hint">(трафик через умный порт)</span></h3>
+    <h3>Частые сайты <span class="hint">(трафик через умный порт)</span> <button id="ctl-hist-gear" title="настройки: лимит истории и логов (из истории частых сайтов)" style="font-size:12px;padding:1px 8px">⚙</button></h3>
     <div class="filters">
       <label>Период: <select id="ctl-sites-period" title="За какой период считать «Частые сайты». «календарь…» — произвольный диапазон.">
         <option value="all">вся история</option>
@@ -204,7 +203,7 @@
   </section>
 </main>
 
-<footer>neko-pool v0.3.8 · пульт управления · <span id="foot-status"></span></footer>
+<footer>neko-pool v0.3.9 · пульт управления · <span id="foot-status"></span></footer>
 <script src="app.js"></script>
 </body>
 </html>
