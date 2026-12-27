@@ -129,6 +129,8 @@ def save_settings(updates: dict) -> dict:
         raise ControlError("smart_top_k должен быть 1..50")
     if cur["language"] not in ("ru", "en"):
         raise ControlError("language: ru | en")
+    if cur.get("anim_mode") not in ("list", "ring"):
+        raise ControlError("anim_mode: list | ring")
     _write_json_atomic(config.settings_file(), cur)
     return cur
 

@@ -241,26 +241,79 @@ class PoolCanvas(Gtk.DrawingArea):
         return (mt ** 3 * p0[0] + 3 * mt * mt * s * p1[0] + 3 * mt * s * s * p2[0] + s ** 3 * p3[0],
                 mt ** 3 * p0[1] + 3 * mt * mt * s * p1[1] + 3 * mt * s * s * p2[1] + s ** 3 * p3[1])
 
-    def on_draw(self, _w, cr):
-        """Раскладка — по всему полю (device-координаты, как в v0.3.2), размеры — по k.
+    @staticmethod
+    def _tw(cr, text: str, size: float) -> float:
+        """Ширина текста в Cairo (шрифт — жирный DejaVu Sans, выбран в on_draw)."""
+        cr.set_font_size(size)
+        return float(cr.text_extents(text)[2])
 
-        k сжимает/растит элементы (шрифты, круги, чипы, отступы), но НЕ позиционирует
-        их в «письмо-бокс»: картинка всегда заполняет всё окно и не выглядит сжатой.
-        """
+    @staticmethod
+    def _node_col(enabled, alive):
+        if not enabled:
+            return (0.45, 0.45, 0.5, 0.55)
+        if alive is False:
+            return (0.85, 0.30, 0.35, 1)
+        if alive is None:
+            return (0.82, 0.68, 0.33, 1)   # жёлтый: проверок нет → в пуле не запущен
+        return (0.36, 0.78, 0.58, 1)
+
+    def _draw_node_circle(self, cr, x, y, r, inf, is_champ, t, km):
+        """Круг подписки: пульс чемпиона, заливка, цветное кольцо по статусу."""
+        enabled, alive = inf["enabled"], inf["alive"]
+        if is_champ and enabled:
+            pp = 0.5 + 0.5 * math.sin(t * 3.0)
+            cr.set_source_rgba(0.93, 0.78, 0.35, 0.25 + 0.35 * pp)
+            cr.arc(x, y, r + (6 + 4 * pp) * km, 0, 2 * math.pi)
+            cr.fill()
+        cr.set_source_rgba(0.10, 0.09, 0.17, 1)
+        cr.arc(x, y, r, 0, 2 * math.pi)
+        cr.fill()
+        cr.set_source_rgba(*self._node_col(enabled, alive))
+        cr.set_line_width(max(0.6, (3 if is_champ else 2) * km))
+        cr.arc(x, y, r * 0.88, 0, 2 * math.pi)
+        cr.stroke()
+
+    def _draw_chip_row(self, cr, inf, cx_text, top_y, km, align="center"):
+        """Чип-флаг страны + пинг. cx_text — центр (или край при align), top_y — верх чипа."""
+        cw = 20 * km
+        h = 13 * km
+        ping_txt = inf["ping_txt"]
+        pw = self._tw(cr, ping_txt, 8.5 * km) if ping_txt else 0.0
+        total = cw + ((4 * km + pw) if ping_txt else 0.0)
+        if align == "left":
+            sx = cx_text
+        elif align == "right":
+            sx = cx_text - total
+        else:
+            sx = cx_text - total / 2.0
+        self._round_rect(cr, sx, top_y, cw, h, 4 * km)
+        cr.set_source_rgba(*self._flag_color(inf["country"] or "??"), 0.95)
+        cr.fill()
+        cr.set_source_rgba(0.97, 0.97, 1.0, 1.0)
+        ct = inf["country"] or "??"
+        ctw = self._tw(cr, ct, 7.8 * km)
+        cr.move_to(sx + (cw - ctw) / 2, top_y + h * 0.78)
+        cr.show_text(ct)
+        if ping_txt:
+            cr.set_font_size(8.5 * km)
+            cr.set_source_rgba(0.63, 0.85, 0.68, 0.95)
+            cr.move_to(sx + cw + 4 * km, top_y + h * 0.78)
+            cr.show_text(ping_txt)
+
+    def on_draw(self, _w, cr):
+        """Анимация пула: два режима — «список» (вход слева) и «кольцо» (вход в центре)."""
         alloc = self.get_allocation()
         W, H = max(alloc.width, 320), max(alloc.height, 160)
         t = time.time()
-        self._hits = []          # (x, y, w, h, tooltip) — device-координаты
+        self._hits = []
         self._geo = (0.0, 0.0, 1.0)
-        # панель — на всё окно
         self._round_rect(cr, 0.5, 0.5, W - 1, H - 1, 16)
         cr.set_source_rgba(0.095, 0.09, 0.16, 1.0)
         cr.fill_preserve()
         cr.set_source_rgba(0.32, 0.27, 0.5, 0.55)
         cr.set_line_width(1)
         cr.stroke()
-        # базовый масштаб элементов (круг, шрифты, отступы); уточняется ниже под плотность
-        k_raw = max(0.55, min(min(W / 640.0, H / 300.0), 1.35))
+        cr.select_font_face("DejaVu Sans", 0, 1)
 
         st = self.app.state or {}
         status = self.app.status or {}
@@ -271,31 +324,44 @@ class PoolCanvas(Gtk.DrawingArea):
         champ_name = champ.get("name")
         front = (st.get("pool") or {}).get("front_port") or "—"
         members_state = {m.get("member"): m for m in (status.get("members") or [])}
+        lang = getattr(self.app, "lang", "ru")
+        k_raw = max(0.55, min(min(W / 640.0, H / 300.0), 1.35))
 
-        # ---- инфо по member'ам в условных единицах (k=1): выбираем масштаб и детали ----
+        # ---- инфо по member'ам (единицы k): реальные ширины текста через Cairo ----
+        n_subs = len(subs)
+        # размер узлов адаптируется к количеству: 5-9 — крупные, 100/1000 — мелкие
+        k_n = max(0.10, min(1.20, math.sqrt(14.0 / max(1, n_subs))))
+        R1 = 20.0      # базовый радиус круга подписки (было 17 — «чуть больше»)
+        CH1 = 20.0     # чип-флаг
+        note_txt = tr(lang, "не в пуле")
         infos1 = []
         for s in subs:
             nm = str(s.get("name") or "")
-            ms = members_state.get(nm) or {}
+            ms_ = members_state.get(nm) or {}
             en_ = bool(s.get("enabled"))
-            al_ = bool(ms.get("ok")) if ms else None
+            al_ = bool(ms_.get("ok")) if ms_ else None
             ci_ = (current or {}).get(nm) or {}
             srv_ = str(ci_.get("server") or "")
             if len(srv_) > 13:
                 srv_ = srv_[:12] + "…"
-            pg_ = ms.get("latency_ms")
+            pg_ = ms_.get("latency_ms")
             ping_txt_ = f"{pg_} ms" if pg_ is not None else ""
+            country_ = str(ci_.get("country") or "")[:2].upper()
+            name_w1 = self._tw(cr, nm, 10.5)
+            ping_w1 = self._tw(cr, ping_txt_, 8.5) if ping_txt_ else 0.0
+            node_w1 = CH1 + ((4.0 + ping_w1) if ping_txt_ else 0.0)
             infos1.append({
                 "name": nm, "enabled": en_, "alive": al_, "ci": ci_,
-                "country": str(ci_.get("country") or "")[:2].upper(),
-                "server": srv_, "ping_txt": ping_txt_,
+                "country": country_, "server": srv_, "ping_txt": ping_txt_,
                 "has_node": bool(ci_.get("node")),
-                "name_w1": len(nm) * 6.0,
-                "node_w1": 18.0 + ((4.0 + len(ping_txt_) * 4.6) if ping_txt_ else 0.0),
-                "addr_w1": len(srv_) * 4.3 if srv_ else 0.0,
+                "name_w1": name_w1,
+                "node_w1": node_w1 if (ci_.get("node") and en_ and al_ is not False) else 0.0,
+                "addr_w1": self._tw(cr, srv_, 8.3) if srv_ else 0.0,
+                "star_w1": self._tw(cr, "★ чемпион", 9.5) if nm == champ_name else 0.0,
+                "note_w1": self._tw(cr, note_txt, 8.5) if (en_ and al_ is None) else 0.0,
             })
 
-        # цели умного выбора → бейджи по member'ам (label, tooltip, ширина при k=1)
+        # цели умного выбора → бейджи (label, tooltip, ширина при k=1)
         targets = [tt for tt in (smart.get("targets") or []) if tt.get("assign_member")]
         by_member: dict[str, list] = {}
         for tt in targets:
@@ -306,7 +372,57 @@ class PoolCanvas(Gtk.DrawingArea):
                    + (f" ({ams} ms)" if ams is not None else "")
                    + (f"\nURL: {tt.get('url')}" if tt.get("url") else "")
                    + (f"\nhosts: {', '.join(hosts[:6])}" if hosts else ""))
-            by_member.setdefault(tt["assign_member"], []).append((label, tip, len(label) * 5.6 + 12.0))
+            by_member.setdefault(tt["assign_member"], []).append(
+                (label, tip, self._tw(cr, label, 9.5) + 12.0))
+
+        ctx = {
+            "W": W, "H": H, "t": t, "k_raw": k_raw, "subs": subs, "infos1": infos1,
+            "k_n": k_n, "R1": R1, "CH1": CH1, "champ": champ, "champ_name": champ_name,
+            "front": front, "members_state": members_state, "note_txt": note_txt,
+            "by_member": by_member, "smart": smart, "current": current,
+        }
+        if (getattr(self.app, "anim_mode", "list") or "list") == "ring":
+            self._draw_ring(cr, ctx)
+        else:
+            self._draw_list(cr, ctx)
+
+    def _draw_header(self, cr, ctx, k):
+        """Верхняя строка: приложения → вход, чемпион."""
+        cr.set_source_rgba(0.80, 0.78, 0.95, 0.95)
+        cr.set_font_size(13 * k)
+        cr.move_to(18 * k, 26 * k)
+        cr.show_text(f"Приложения → 127.0.0.1:{ctx['front']}")
+        cr.set_font_size(11.5 * k)
+        cr.set_source_rgba(0.62, 0.59, 0.82, 0.95)
+        champ = ctx["champ"]
+        if ctx["champ_name"]:
+            ms = champ.get("ms")
+            cr.move_to(18 * k, 45 * k)
+            cr.show_text(f"чемпион: {ctx['champ_name']}" + (f" · EMA {ms} ms" if ms is not None else ""))
+        else:
+            cr.move_to(18 * k, 45 * k)
+            cr.show_text("чемпион: нет данных")
+
+    # ---------------- режим «список» (вход слева, подписки в ряд) ----------------
+
+    def _draw_list(self, cr, ctx):
+        W, H, t, k_raw = ctx["W"], ctx["H"], ctx["t"], ctx["k_raw"]
+        subs, infos1, k_n = ctx["subs"], ctx["infos1"], ctx["k_n"]
+        R1, CH1, by_member = ctx["R1"], ctx["CH1"], ctx["by_member"]
+        champ_name, front = ctx["champ_name"], ctx["front"]
+        cnt = len(subs)
+
+        def _halves(show_node_, show_addr_):
+            hs = []
+            for inf in infos1:
+                h = R1
+                h = max(h, inf["name_w1"] / 2.0, inf["star_w1"] / 2.0, inf["note_w1"] / 2.0)
+                if show_node_ and inf["node_w1"]:
+                    h = max(h, inf["node_w1"] / 2.0)
+                    if show_addr_ and inf["server"]:
+                        h = max(h, inf["addr_w1"] / 2.0)
+                hs.append(h + 2.0)
+            return hs
 
         def _widest_badge_row_w1(mb_):
             best = 0.0
@@ -317,55 +433,37 @@ class PoolCanvas(Gtk.DrawingArea):
                     best = max(best, sum(ws) + 6.0 * len(ws))
             return best
 
-        # подбираем самый подробный набор (чип+пинг, адрес, строки бейджей), при
-        # необходимости чуть уменьшая k: суммарная ширина + отступы (208k+70k) ≤ W
         k = k_raw
-        show_node, show_addr, max_badges, halves = False, False, 0, []
+        show_node, show_addr, max_badges = False, False, 0
+        h1 = _halves(False, False)
         for sn_, sa_ in ((True, True), (True, False), (False, False)):
-            h1 = []
-            for inf in infos1:
-                h = 17.0
-                h = max(h, inf["name_w1"] / 2.0)
-                if sn_ and inf["has_node"] and inf["enabled"] and inf["alive"] is not False:
-                    h = max(h, inf["node_w1"] / 2.0)
-                    if sa_ and inf["server"]:
-                        h = max(h, inf["addr_w1"] / 2.0)
-                h1.append(h + 2.0)
-            need_d = sum(2.0 * h for h in h1) + 278.0
-            if W / need_d < 0.62 and (sn_, sa_) != (False, False):
+            h1_ = _halves(sn_, sa_)
+            need_d = k_n * sum(2.0 * h for h in h1_) + 278.0
+            k_fit = min(k_raw, W / need_d if need_d > 0 else k_raw)
+            if (sn_, sa_) != (False, False) and k_fit * k_n < 0.55:
                 continue
-            mb_best = 0
-            need = need_d
+            mb_best, need = 0, need_d
             for mb_ in (3, 2, 1):
                 rw = _widest_badge_row_w1(mb_)
-                if rw and W / max(need_d, rw + 278.0) >= 0.62:
+                need_b = max(need_d, k_n * rw + 278.0)
+                if rw and min(k_raw, W / need_b) * k_n >= 0.48:
                     mb_best = mb_
-                    need = max(need_d, rw + 278.0)
+                    need = need_b
                     break
-            k = max(0.55, min(k_raw, W / need if need > 0 else k_raw))
-            show_node, show_addr, max_badges = sn_, sa_, mb_best
-            halves = [h * k for h in h1]
+            k = max(0.55, k_fit if (sn_, sa_) != (False, False) or mb_best == 0 else min(k_raw, W / need))
+            show_node, show_addr, max_badges, h1 = sn_, sa_, mb_best, h1_
             break
+        km = k * k_n
+        text_ok = km >= 0.42
+        if not text_ok:
+            show_node = show_addr = False
+            max_badges = 0
+            h1 = [R1 for _ in range(cnt)]
+        halves = [h * km for h in h1]
 
-        # ---- верхняя строка ----
-        cr.set_source_rgba(0.80, 0.78, 0.95, 0.95)
-        cr.select_font_face("DejaVu Sans", 0, 1)
-        cr.set_font_size(13 * k)
-        head = f"Приложения → 127.0.0.1:{front}"
-        cr.move_to(18 * k, 26 * k)
-        cr.show_text(head)
-        cr.set_font_size(11.5 * k)
-        cr.set_source_rgba(0.62, 0.59, 0.82, 0.95)
-        if champ_name:
-            ms = champ.get("ms")
-            cr.move_to(18 * k, 45 * k)
-            cr.show_text(f"чемпион: {champ_name}" + (f" · EMA {ms} ms" if ms is not None else ""))
-        else:
-            cr.move_to(18 * k, 45 * k)
-            cr.show_text("чемпион: нет данных")
-
-        # ---- контейнер входа ----
         bx, by, bw, bh = 18 * k, 60 * k, 150 * k, 34 * k
+        self._draw_header(cr, ctx, k)
+        # контейнер входа
         self._round_rect(cr, bx, by, bw, bh, 10 * k)
         cr.set_source_rgba(0.42, 0.30, 0.74, 0.9)
         cr.fill()
@@ -374,36 +472,40 @@ class PoolCanvas(Gtk.DrawingArea):
         cr.move_to(bx + 12 * k, by + 22 * k)
         cr.show_text("вход :" + str(front))
 
-        # ---- member'ы: естественные позиции + мягкое расталкивание ----
-        cnt = len(subs)
         x0 = bx + bw + 40 * k
         x1 = max(x0 + 60 * k, W - 70 * k)
-        # центральная линия: между заголовком и нижними подписями
         yc = max(110 * k, min(H - 102 * k, H * 0.55))
 
-        # инфо в пикселях (k учтён) + бейджи (ширины в px)
         infos = []
         for inf in infos1:
             d = dict(inf)
-            d["name_w"] = inf["name_w1"] * k
-            d["node_w"] = inf["node_w1"] * k
-            d["addr_w"] = inf["addr_w1"] * k
-            d["chip_w"] = 18 * k
-            d["badges"] = [(lbl, tip, w1 * k) for lbl, tip, w1 in (by_member.get(inf["name"]) or [])]
+            d["name_w"] = inf["name_w1"] * km
+            d["node_w"] = inf["node_w1"] * km
+            d["addr_w"] = inf["addr_w1"] * km
+            d["badges"] = [(lbl, tip, w1 * km) for lbl, tip, w1 in (by_member.get(inf["name"]) or [])]
             infos.append(d)
-
-        avail = x1 - x0
 
         desired = [x0 + (x1 - x0) * (idx / max(1, cnt - 1) if cnt > 1 else 0.5)
                    for idx in range(cnt)]
+        # если даже круги не влезают по ширине (100/1000 подписок) — ужимаем масштаб узлов
+        total_h = sum(2.0 * h for h in halves)
+        span_w = x1 - x0
+        if cnt and total_h > span_w + 1e-6 and span_w > 0:
+            fit = span_w / total_h
+            km *= fit
+            halves = [h * fit for h in halves]
+            text_ok = False
+            show_node = show_addr = False
+            max_badges = 0
         xs = relax_x(desired, halves, x0, x1) if cnt else []
         pts = [(xs[idx], yc, subs[idx]) for idx in range(cnt)]
         self._dbg = {"xs": list(xs), "halves": list(halves), "x0": x0, "x1": x1,
                      "show_node": show_node, "show_addr": show_addr,
-                     "max_badges": max_badges, "badge_pos": {}, "W": W, "H": H, "k": k}
+                     "max_badges": max_badges, "badge_pos": {}, "W": W, "H": H,
+                     "k": k, "km": km, "k_n": k_n, "mode": "list"}
 
         # ---- линии от входа к members: толщина — трафик, точки — соединения ----
-        traffic = smart.get("traffic") or {}
+        traffic = ctx["smart"].get("traffic") or {}
         tmembers = traffic.get("members") or {}
         for x, y, s in pts:
             name = s.get("name")
@@ -426,7 +528,7 @@ class PoolCanvas(Gtk.DrawingArea):
             cr.move_to(*p0)
             cr.curve_to(p1[0], p1[1], p2[0], p2[1], p3[0], p3[1])
             cr.stroke()
-            if conns > 0:
+            if conns > 0 and text_ok:
                 ndots = max(1, min(9, conns))
                 spd = 0.35 + min(0.8, nbytes / 400000.0)
                 for kk in range(ndots):
@@ -447,81 +549,35 @@ class PoolCanvas(Gtk.DrawingArea):
         for idx, (x, y, s) in enumerate(pts):
             inf = infos[idx]
             name = inf["name"]
-            enabled = inf["enabled"]
-            ms = members_state.get(name) or {}
-            alive = inf["alive"]
             is_champ = name == champ_name
-            # цвет
-            if not enabled:
-                col = (0.45, 0.45, 0.5, 0.55)
-            elif alive is False:
-                col = (0.85, 0.30, 0.35, 1)
-            elif alive is None:
-                col = (0.82, 0.68, 0.33, 1)  # жёлтый: проверок нет → в пуле не запущен
-            else:
-                col = (0.36, 0.78, 0.58, 1)
-            # пульс чемпиона
-            if is_champ and enabled:
-                pp = 0.5 + 0.5 * math.sin(t * 3.0)
-                cr.set_source_rgba(0.93, 0.78, 0.35, 0.25 + 0.35 * pp)
-                cr.arc(x, y, (24 + 5 * pp) * k, 0, 2 * math.pi)
-                cr.fill()
-            cr.set_source_rgba(0.10, 0.09, 0.17, 1)
-            cr.arc(x, y, 17 * k, 0, 2 * math.pi)
-            cr.fill()
-            cr.set_source_rgba(*col)
-            cr.set_line_width(max(1.0, (3 if is_champ else 2) * k))
-            cr.arc(x, y, 15 * k, 0, 2 * math.pi)
-            cr.stroke()
-            cr.set_font_size(10.5 * k)
-            cr.set_source_rgba(0.90, 0.88, 1.0, 0.95 if enabled else 0.5)
-            tw = len(name or "") * 6 * k
-            cr.move_to(x - tw / 2, y + 33 * k)
-            cr.show_text(str(name))
-            if is_champ:
-                cr.set_font_size(9.5 * k)
+            self._draw_node_circle(cr, x, y, R1 * km, inf, is_champ, t, km)
+            if text_ok:
+                cr.set_font_size(10.5 * km)
+                cr.set_source_rgba(0.90, 0.88, 1.0, 0.95 if inf["enabled"] else 0.5)
+                cr.move_to(x - inf["name_w"] / 2, y + (R1 + 16) * km)
+                cr.show_text(name)
+            if is_champ and text_ok:
+                cr.set_font_size(9.5 * km)
                 cr.set_source_rgba(0.93, 0.78, 0.35, 0.95)
-                stx = len("★ чемпион") * 5.2 * k
-                cr.move_to(x - stx / 2, y - 24 * k)
+                sw_ = self._tw(cr, "★ чемпион", 9.5 * km)
+                cr.move_to(x - sw_ / 2, y - (R1 + 7) * km)
                 cr.show_text("★ чемпион")
-            if enabled and alive is None:
-                cr.set_font_size(8.5 * k)
+            if inf["enabled"] and inf["alive"] is None and text_ok:
+                cr.set_font_size(8.5 * km)
                 cr.set_source_rgba(0.82, 0.68, 0.33, 0.95)
-                note = tr(getattr(self.app, "lang", "ru"), "не в пуле")
-                cr.move_to(x - len(note) * 4.6 * k / 2, y + 47 * k)
-                cr.show_text(note)
-
-            # ---- параметры текущей ноды для рабочих: чип-флаг + пинг, ниже адрес ----
-            if show_node and inf["has_node"] and enabled and alive is not False:
-                country = inf["country"]
-                server = inf["server"]
-                ping_txt = inf["ping_txt"]
-                # строка 1: чип-флажок + пинг
-                chip_w = inf["chip_w"]
-                w1 = inf["node_w"]
-                sx = x - w1 / 2
-                self._round_rect(cr, sx, y + 39 * k, chip_w, 12 * k, 4 * k)
-                cr.set_source_rgba(*self._flag_color(country or "??"), 0.95)
-                cr.fill()
-                cr.set_source_rgba(0.97, 0.97, 1.0, 1.0)
-                cr.set_font_size(7.8 * k)
-                cw = len(country or "??") * 4.6 * k
-                cr.move_to(sx + (chip_w - cw) / 2, y + 48.5 * k)
-                cr.show_text(country or "??")
-                if ping_txt:
-                    cr.set_font_size(8.5 * k)
-                    cr.set_source_rgba(0.63, 0.85, 0.68, 0.95)
-                    cr.move_to(sx + chip_w + 4 * k, y + 48.5 * k)
-                    cr.show_text(ping_txt)
-                # строка 2: адрес (только при просторной раскладке)
-                if server and show_addr:
-                    cr.set_font_size(8.3 * k)
+                nw = self._tw(cr, ctx["note_txt"], 8.5 * km)
+                cr.move_to(x - nw / 2, y + (R1 + 30) * km)
+                cr.show_text(ctx["note_txt"])
+            if show_node and inf["has_node"] and inf["enabled"] and inf["alive"] is not False:
+                self._draw_chip_row(cr, inf, x, y + (R1 + 22) * km, km, align="center")
+                if show_addr and inf["server"]:
+                    cr.set_font_size(8.3 * km)
                     cr.set_source_rgba(0.80, 0.78, 0.93, 0.9)
-                    cr.move_to(x - len(server) * 4.3 * k / 2, y + 61.5 * k)
-                    cr.show_text(server)
+                    cr.move_to(x - inf["addr_w"] / 2, y + (R1 + 44.5) * km)
+                    cr.show_text(inf["server"])
 
         # ---- бегущие точки: вход → чемпион (если трафика ещё нет) ----
-        if not tmembers:
+        if not tmembers and text_ok:
             for x, y, s in pts:
                 if s.get("name") != champ_name:
                     continue
@@ -533,32 +589,36 @@ class PoolCanvas(Gtk.DrawingArea):
                     cr.arc(px, py, 2.4 * k, 0, 2 * math.pi)
                     cr.fill()
 
-        # ---- бейджи умного выбора у member'ов: расталкиваются по строкам ----
-        cr.set_font_size(9.5 * k)
+        # ---- бейджи умного выбора: расталкиваются по строкам ----
+        text_scale = 1.0 if text_ok else 0.0
         badge_pos: dict = {}
-        for r in range(max_badges):
-            row_items = [(idx, infos[idx]["badges"][r]) for idx in range(cnt)
-                         if r < len(infos[idx]["badges"])]
-            if not row_items:
-                continue
-            des = [xs[idx] for idx, _ in row_items]
-            hs = [bb[2] / 2 + 4 * k for _, bb in row_items]
-            rxs = relax_x(des, hs, x0, x1)
-            for (idx, _bb), rx in zip(row_items, rxs):
-                badge_pos[(idx, r)] = rx
+        if max_badges and text_ok:
+            cr.set_font_size(9.5 * km)
+            for r in range(max_badges):
+                row_items = [(idx, infos[idx]["badges"][r]) for idx in range(cnt)
+                             if r < len(infos[idx]["badges"])]
+                if not row_items:
+                    continue
+                des = [xs[idx] for idx, _ in row_items]
+                hs = [bb[2] / 2 + 4 * km for _, bb in row_items]
+                rxs = relax_x(des, hs, x0, x1)
+                for (idx, _bb), rx in zip(row_items, rxs):
+                    badge_pos[(idx, r)] = rx
+        if text_ok:
+            for idx in range(cnt):
+                x, y = xs[idx], yc
+                for r, (tn, tip, tw) in enumerate(infos[idx]["badges"][:max_badges]):
+                    tx = badge_pos.get((idx, r), x) - tw / 2
+                    ty = y + (R1 + 61) * km + r * 16 * km
+                    self._round_rect(cr, tx, ty, tw, 13 * km, 5 * km)
+                    cr.set_source_rgba(0.25, 0.55, 0.45, 0.75)
+                    cr.fill()
+                    cr.set_source_rgba(0.92, 0.97, 0.95, 1)
+                    cr.set_font_size(9.5 * km)
+                    cr.move_to(tx + 6 * km, ty + 10 * km)
+                    cr.show_text(tn)
+                    self._hits.append((tx, ty, tw, 15 * km, tip))
         self._dbg["badge_pos"] = dict(badge_pos)
-        for idx in range(cnt):
-            x, y = xs[idx], yc
-            for r, (tn, tip, tw) in enumerate(infos[idx]["badges"][:max_badges]):
-                tx = badge_pos.get((idx, r), x) - tw / 2
-                ty = y + 78 * k + r * 16 * k
-                self._round_rect(cr, tx, ty, tw, 13 * k, 5 * k)
-                cr.set_source_rgba(0.25, 0.55, 0.45, 0.75)
-                cr.fill()
-                cr.set_source_rgba(0.92, 0.97, 0.95, 1)
-                cr.move_to(tx + 6 * k, ty + 10 * k)
-                cr.show_text(tn)
-                self._hits.append((tx, ty, tw, 15 * k, tip))
 
         # ---- интернет справа: линия от чемпиона + бегущие точки ----
         champ_pt = None
@@ -586,9 +646,288 @@ class PoolCanvas(Gtk.DrawingArea):
             cr.fill()
         cr.set_source_rgba(0.62, 0.59, 0.82, 0.9)
         cr.set_font_size(11.5 * k)
-        itw = len("Интернет") * 6.6 * k
+        itw = self._tw(cr, "Интернет", 11.5 * k)
         cr.move_to(W - itw - 20 * k, 70 * k)
         cr.show_text("Интернет")
+
+    # ---------------- режим «кольцо» (вход в центре, подписки вокруг) ----------------
+
+    @staticmethod
+    def _ring_layout(subs_infos, ks, detail, R1, CH1_full, R_max):
+        """Разложить узлы по концентрическим кольцам (заполняя внутренние первыми).
+
+        detail: 0 — только круги; 1 — имя; 2 — имя + чип/пинг; 3 — + адрес.
+        Возвращает (rings, R_net) где rings = [(r, [(idx, angle), ...]), ...] или None.
+        """
+        n = len(subs_infos)
+        if n == 0:
+            return [], None
+        R = R1 * ks
+        rc = (R1 + 8) * ks
+        lines = (1 if detail >= 1 else 0) + (1 if detail >= 2 else 0) + (1 if detail >= 3 else 0)
+        step = max(2 * R1 + 10, 2 * R1 + lines * 13 + 8) * ks
+        rings = []
+        remaining = list(range(n))
+        r = rc + (R1 + 14) * ks
+        while remaining and r <= R_max - 4:
+            arc_cap = 2 * math.pi * r
+            taken, slots, used = [], [], 0.0
+            for i in remaining:
+                inf = subs_infos[i]
+                w = 2 * R1
+                if detail >= 1:
+                    w = max(w, inf["name_w1"])
+                if detail >= 2 and inf["node_w1"]:
+                    w = max(w, inf["node_w1"])
+                if detail >= 3 and inf["server"] and inf["addr_w1"]:
+                    w = max(w, inf["addr_w1"])
+                slot = (w + 10.0) * ks
+                if taken and used + slot > arc_cap:
+                    break
+                taken.append(i)
+                slots.append(slot)
+                used += slot
+            if not taken:
+                break
+            shift = (arc_cap - used) / 2.0
+            cur = shift
+            items = []
+            for i, slot in zip(taken, slots):
+                ang = -math.pi / 2 + (cur + slot / 2.0) / r
+                items.append((i, ang))
+                cur += slot
+            rings.append((r, items))
+            for i in taken:
+                remaining.remove(i)
+            r += step
+        if remaining:
+            return None
+        r_last = rings[-1][0] if rings else rc
+        R_net = r_last + max(26.0 * ks, R + 10 * ks + 4)
+        if R_net > R_max:
+            return None
+        return rings, R_net
+
+    def _draw_ring(self, cr, ctx):
+        W, H, t, k_raw = ctx["W"], ctx["H"], ctx["t"], ctx["k_raw"]
+        subs, infos1, k_n = ctx["subs"], ctx["infos1"], ctx["k_n"]
+        R1, CH1 = ctx["R1"], ctx["CH1"]
+        champ_name, front = ctx["champ_name"], ctx["front"]
+        n = len(subs)
+
+        self._draw_header(cr, ctx, k_raw)
+
+        top = 58 * k_raw
+        cx = W / 2.0
+        cy = top + (H - top) / 2.0
+        R_max = min(W / 2.0 - 6.0, (H - top) / 2.0 - 2.0)
+
+        # ---- подбор масштаба: уменьшаем узлы, пока кольца не влезут ----
+        best = None
+        ks_c = k_raw * 1.05 * max(0.5, min(1.0, k_n))
+        if ks_c > k_raw * 1.05:
+            ks_c = k_raw * 1.05
+        for _ in range(48):
+            ks = ks_c
+            if ks < 0.04:
+                break
+            detail = 3 if ks >= 0.85 else (2 if ks >= 0.58 else (1 if ks >= 0.40 else 0))
+            lay = self._ring_layout(infos1, ks, detail, R1, CH1, R_max)
+            if lay is not None:
+                best = (ks, detail, lay[0], lay[1])
+                break
+            ks_c *= 0.86
+
+        # центр «вход»
+        rc = (R1 + 8) * (best[0] if best else 0.6)
+        cr.set_source_rgba(0.42, 0.30, 0.74, 0.92)
+        cr.arc(cx, cy, rc, 0, 2 * math.pi)
+        cr.fill()
+        cr.set_source_rgba(0.95, 0.94, 1.0, 1.0)
+        f1 = max(5.0, 11.5 * (best[0] if best else 0.6))
+        cr.set_font_size(f1)
+        s1 = "вход"
+        w1 = cr.text_extents(s1)[2]
+        cr.move_to(cx - w1 / 2, cy - rc * 0.10)
+        cr.show_text(s1)
+        cr.set_font_size(max(4.5, 10.0 * (best[0] if best else 0.6)))
+        s2 = ":" + str(front)
+        w2 = cr.text_extents(s2)[2]
+        cr.move_to(cx - w2 / 2, cy + rc * 0.55)
+        cr.show_text(s2)
+
+        if n == 0:
+            cr.set_source_rgba(0.62, 0.59, 0.82, 0.9)
+            cr.set_font_size(11 * k_raw)
+            cr.move_to(cx + rc + 14 * k_raw, cy + 4 * k_raw)
+            cr.show_text("подписок нет")
+            self._dbg = {"mode": "ring", "W": W, "H": H}
+            return
+        if best is None:
+            # экстремально много подписей: просто точки по окружности
+            ks, detail, rings, R_net = 0.05, 0, [], min(R_max, R_max)
+            items = []
+            rr = R_max * 0.6
+            for i in range(n):
+                ang = -math.pi / 2 + 2 * math.pi * i / n
+                items.append((i, ang))
+            rings = [(rr, items)]
+        else:
+            ks, detail, rings, R_net = best
+
+        Rpx = R1 * ks
+        km = ks
+        label_boxes: list = []
+        traffic = ctx["smart"].get("traffic") or {}
+        tmembers = traffic.get("members") or {}
+        pos: dict = {}
+        for r, items in rings:
+            for idx, ang in items:
+                pos[idx] = (cx + r * math.cos(ang), cy + r * math.sin(ang), ang, r)
+
+        # ---- линии от центра к узлам ----
+        for idx, (x, y, ang, r) in pos.items():
+            ux, uy = math.cos(ang), math.sin(ang)
+            tm = tmembers.get(subs[idx].get("name")) or {}
+            conns = int(tm.get("conns") or 0)
+            nbytes = int(tm.get("bytes") or 0)
+            if conns > 0:
+                alpha = min(0.85, 0.30 + 0.12 * math.log2(1 + nbytes / 512.0))
+                lw = 1.4 + min(4.5, 1.1 * math.log2(1 + nbytes / 1024.0))
+                col = (0.55, 0.50, 0.92, alpha)
+            else:
+                lw = 1.3
+                col = (0.45, 0.40, 0.75, 0.16)
+            p0 = (cx + rc * ux, cy + rc * uy)
+            p3 = (x - Rpx * 1.05 * ux, y - Rpx * 1.05 * uy)
+            perp = (-uy, ux)
+            dx, dy = p3[0] - p0[0], p3[1] - p0[1]
+            dist = math.hypot(dx, dy)
+            off = 0.14 * dist * math.sin(t * 0.4 + idx)   # лёгкое покачивание линий
+            c1 = (p0[0] + dx * 0.33 + perp[0] * off, p0[1] + dy * 0.33 + perp[1] * off)
+            c2 = (p0[0] + dx * 0.67 + perp[0] * off, p0[1] + dy * 0.67 + perp[1] * off)
+            cr.set_source_rgba(*col)
+            cr.set_line_width(max(0.7, lw * max(0.6, ks)))
+            cr.move_to(*p0)
+            cr.curve_to(c1[0], c1[1], c2[0], c2[1], p3[0], p3[1])
+            cr.stroke()
+            if conns > 0 and detail >= 1:
+                ndots = max(1, min(9, conns))
+                spd = 0.35 + min(0.8, nbytes / 400000.0)
+                for kk in range(ndots):
+                    ph = (t * spd + kk / ndots + idx * 0.07) % 1.0
+                    px, py = self._bez(p0, c1, c2, p3, ph)
+                    cr.set_source_rgba(0.80, 0.70, 1.0, 0.9 * (1 - abs(ph - 0.5)))
+                    cr.arc(px, py, (2.0 + (0.6 if nbytes > 30000 else 0.0)) * max(0.6, min(1.0, ks)),
+                           0, 2 * math.pi)
+                    cr.fill()
+
+        # ---- узлы + подписи (наружу от круга) ----
+        for idx in range(n):
+            if idx not in pos:
+                continue
+            x, y, ang, r = pos[idx]
+            inf = infos1[idx]
+            name = inf["name"]
+            is_champ = name == champ_name
+            ux, uy = math.cos(ang), math.sin(ang)
+            self._draw_node_circle(cr, x, y, Rpx, inf, is_champ, t, km)
+            self._hits.append((x - Rpx, y - Rpx, 2 * Rpx, 2 * Rpx,
+                               f"{name}: {subs[idx].get('enabled') and ('вкл' if inf['alive'] else '?')}"))
+            if detail < 1:
+                continue
+            cr.set_source_rgba(0.90, 0.88, 1.0, 0.95 if inf["enabled"] else 0.5)
+            fs = 10.5 * ks
+            cr.set_font_size(fs)
+            nw = inf["name_w1"] * ks
+            if abs(uy) > 0.5:
+                # сверху/снизу от круга
+                sgn = 1.0 if uy > 0 else -1.0
+                base = y + sgn * (Rpx + 11 * ks) if uy > 0 else y - Rpx - 4 * ks
+                cr.set_source_rgba(0.90, 0.88, 1.0, 0.95 if inf["enabled"] else 0.5)
+                cr.set_font_size(fs)
+                cr.move_to(x - nw / 2, base)
+                cr.show_text(name)
+                label_boxes.append((x - nw / 2, base - fs, x + nw / 2, base, name))
+                if detail >= 2 and inf["node_w1"] and inf["enabled"] and inf["alive"] is not False:
+                    chip_top = base + 4 * ks if uy > 0 else base - fs - 4 * ks - 13 * ks
+                    self._draw_chip_row(cr, inf, x, chip_top, km)
+                    nw_chip = inf["node_w1"] * ks
+                    label_boxes.append((x - nw_chip / 2, chip_top, x + nw_chip / 2, chip_top + 13 * ks, "chip:" + name))
+                    if detail >= 3 and inf["server"]:
+                        cr.set_font_size(8.3 * ks)
+                        cr.set_source_rgba(0.80, 0.78, 0.93, 0.9)
+                        ay = chip_top + 13 * ks + 11 * ks if uy > 0 else chip_top - 3 * ks
+                        aw = inf["addr_w1"] * ks
+                        cr.move_to(x - aw / 2, ay)
+                        cr.show_text(inf["server"])
+                        label_boxes.append((x - aw / 2, ay - 8.3 * ks, x + aw / 2, ay, "addr:" + name))
+            else:
+                # слева/справа — вбок
+                left = ux < 0
+                tx = x - Rpx - 6 * ks if left else x + Rpx + 6 * ks
+                align = "right" if left else "left"
+                cr.set_source_rgba(0.90, 0.88, 1.0, 0.95 if inf["enabled"] else 0.5)
+                cr.set_font_size(fs)
+                cr.move_to(tx - nw if left else tx, y - 2 * ks)
+                cr.show_text(name)
+                label_boxes.append((tx - nw if left else tx, y - 2 * ks - fs, tx if left else tx + nw, y - 2 * ks, name))
+                if detail >= 2 and inf["node_w1"] and inf["enabled"] and inf["alive"] is not False:
+                    self._draw_chip_row(cr, inf, tx, y + 3 * ks, km, align=align)
+                if detail >= 3 and inf["server"]:
+                    cr.set_font_size(8.3 * ks)
+                    cr.set_source_rgba(0.80, 0.78, 0.93, 0.9)
+                    aw = inf["addr_w1"] * ks
+                    cr.move_to(tx - aw if left else tx, y + 29 * ks)
+                    cr.show_text(inf["server"])
+            if is_champ and detail >= 1:
+                cr.set_font_size(9.5 * ks)
+                cr.set_source_rgba(0.93, 0.78, 0.35, 0.95)
+                sw_ = self._tw(cr, "★ чемпион", 9.5 * ks)
+                if abs(uy) <= 0.5:
+                    cr.move_to(x - sw_ / 2, y - Rpx - 20 * ks)
+                elif uy < 0:      # узел сверху — звезда под ним (имя уже над кругом)
+                    cr.move_to(x - sw_ / 2, y + Rpx + 42 * ks)
+                else:
+                    cr.move_to(x - sw_ / 2, y - Rpx - 24 * ks)
+                cr.show_text("★ чемпион")
+
+        # ---- внешний круг «Интернет» + линия от чемпиона ----
+        cr.set_source_rgba(0.45, 0.62, 0.90, 0.42)
+        cr.set_line_width(max(1.0, 1.5 * ks))
+        cr.arc(cx, cy, R_net, 0, 2 * math.pi)
+        cr.stroke()
+        cr.set_source_rgba(0.62, 0.70, 0.92, 0.95)
+        f_net = max(5.0, 11.5 * ks)
+        cr.set_font_size(f_net)
+        itw = cr.text_extents("Интернет")[2]
+        cr.move_to(cx - itw / 2, cy - R_net - 5 * ks)
+        cr.show_text("Интернет")
+        for idx, (x, y, ang, r) in pos.items():
+            if subs[idx].get("name") != champ_name:
+                continue
+            ux, uy = math.cos(ang), math.sin(ang)
+            p0 = (x + Rpx * ux, y + Rpx * uy)
+            p3 = (cx + R_net * ux, cy + R_net * uy)
+            perp = (-uy, ux)
+            dx, dy = p3[0] - p0[0], p3[1] - p0[1]
+            off = 0.12 * math.hypot(dx, dy)
+            c1 = (p0[0] + dx * 0.35 + perp[0] * off, p0[1] + dy * 0.35 + perp[1] * off)
+            c2 = (p0[0] + dx * 0.7 + perp[0] * off, p0[1] + dy * 0.7 + perp[1] * off)
+            cr.set_source_rgba(0.45, 0.62, 0.90, 0.55)
+            cr.set_line_width(max(1.0, 1.6 * ks))
+            cr.move_to(*p0)
+            cr.curve_to(c1[0], c1[1], c2[0], c2[1], p3[0], p3[1])
+            cr.stroke()
+            for kk in range(4):
+                ph = (t * 0.7 + kk * 0.25) % 1.0
+                px, py = self._bez(p0, c1, c2, p3, ph)
+                cr.set_source_rgba(0.55, 0.80, 1.0, 0.85 * (1 - abs(ph - 0.5)))
+                cr.arc(px, py, 2.2 * max(0.6, min(1.0, ks)) * 1.0, 0, 2 * math.pi)
+                cr.fill()
+        self._dbg = {"mode": "ring", "W": W, "H": H, "ks": ks, "detail": detail,
+                     "rings": [(r, len(it)) for r, it in rings], "R_net": R_net,
+                     "cx": cx, "cy": cy, "n": n, "labels": label_boxes}
 
 
 # ============================ Окно настроек ============================
@@ -666,6 +1005,21 @@ class SettingsWindow(Gtk.Window):
     def _build_tab_overview(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_border_width(8)
+        topbar = Gtk.Box(spacing=8)
+        lbl_anim = Gtk.Label(label="Схема:")
+        lbl_anim.set_opacity(0.75)
+        topbar.pack_start(lbl_anim, False, False, 0)
+        self.sw_anim_ring = Gtk.Switch()
+        self.sw_anim_ring.set_valign(Gtk.Align.CENTER)
+        self.sw_anim_ring.set_tooltip_text(self.t(
+            "режим анимации: кольцо — вход в центре, подписки вокруг, интернет по внешнему кругу"))
+        self.sw_anim_ring.connect("state-set", self._on_anim_mode_switch)
+        topbar.pack_start(self.sw_anim_ring, False, False, 0)
+        self.lbl_anim_ring = Gtk.Label(label="кольцевая (вход в центре)")
+        self.lbl_anim_ring.set_opacity(0.75)
+        topbar.pack_start(self.lbl_anim_ring, False, False, 0)
+        topbar.set_halign(Gtk.Align.START)
+        box.pack_start(topbar, False, False, 0)
         self.canvas = PoolCanvas(self.app)
         box.pack_start(self.canvas, True, True, 0)
 
@@ -1655,6 +2009,19 @@ class SettingsWindow(Gtk.Window):
             self.chk_autostart.set_active(bool(settings.get("autostart")))
         if not self.chk_supervisor.has_focus():
             self.chk_supervisor.set_active(bool(settings.get("supervisor_enabled")))
+        mode = settings.get("anim_mode") or "list"
+        if getattr(self.app, "anim_mode", "list") != mode:
+            self.app.anim_mode = mode
+            try:
+                self.canvas.queue_draw()
+            except Exception:
+                pass
+        want_ring = mode == "ring"
+        if getattr(self, "sw_anim_ring", None) is not None and \
+                self.sw_anim_ring.get_active() != want_ring and not self.sw_anim_ring.has_focus():
+            self._loading = True
+            self.sw_anim_ring.set_active(want_ring)
+            self._loading = False
         blocks = {b.strip() for b in str(settings.get("tray_stats_blocks") or "").split(",")}
         for key, cb in self.blk_checks.items():
             if not cb.has_focus():
@@ -1671,6 +2038,21 @@ class SettingsWindow(Gtk.Window):
         if (not self._pending_lang and not self._lang_dirty
                 and self.combo_lang.get_active_text() != lang):
             self.combo_lang.set_active(0 if lang == "ru" else 1)
+
+    def _on_anim_mode_switch(self, sw, state):
+        if getattr(self, "_loading", False):
+            return False
+        mode = "ring" if state else "list"
+        if getattr(self.app, "anim_mode", "list") == mode:
+            return False
+        self.app.anim_mode = mode
+        self._bg(lambda: self.app.client.put("/api/control/settings", {"anim_mode": mode}),
+                 "режим анимации сохранён")
+        try:
+            self.canvas.queue_draw()
+        except Exception:
+            pass
+        return False
 
     # ---------------- действия ----------------
     def _note(self, text, error=False):
@@ -1973,6 +2355,7 @@ class TrayApp:
         self.stats_version = 0
         self.stats_ts = 0.0
         self.period = None
+        self.anim_mode = "list"
         self.sites_period = "all"
         self.lang = "ru"
         self.last_error = None

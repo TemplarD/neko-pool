@@ -5,6 +5,7 @@ import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import Optional
 from pathlib import Path
 
 from fastapi import Body, FastAPI, Query
@@ -34,7 +35,7 @@ def _rows(sql: str, params=()) -> list[dict]:
 _nodeinfo_cache: dict = {}
 
 
-def _member_node_info(member: str, tag: str) -> dict | None:
+def _member_node_info(member: str, tag: str) -> Optional[dict]:
     """Параметры ноды (server/port/type/country) из конфига member'а по тегу.
 
     Таблица nodes дедуплицирует ноды по hash (общий тег для разных подписок может
@@ -222,7 +223,7 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/api/smart")
-    def smart_state(sites_period: str = "all", from_ts: float | None = None, to_ts: float | None = None):
+    def smart_state(sites_period: str = "all", from_ts: Optional[float] = None, to_ts: Optional[float] = None):
         conn = _smart_db()
         try:
             smart.ensure_targets(conn)
@@ -323,7 +324,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/smart/sites")
     def smart_sites(limit: int = 50, min_hits: int = 1, period: str = "all",
-                    from_ts: float | None = None, to_ts: float | None = None):
+                    from_ts: Optional[float] = None, to_ts: Optional[float] = None):
         conn = _smart_db()
         try:
             since, until = smart.period_bounds(period, from_ts=from_ts, to_ts=to_ts)
@@ -408,7 +409,7 @@ def create_app() -> FastAPI:
         return out
 
     @app.get("/api/checks")
-    def checks(member: str | None = None, hours: float = 24, limit: int = 5000):
+    def checks(member: Optional[str] = None, hours: float = 24, limit: int = 5000):
         since = time.time() - hours * 3600
         if member:
             rows = _rows("SELECT ts, ok, latency_ms FROM checks WHERE member=? AND ts>=? ORDER BY ts DESC LIMIT ?",
@@ -427,14 +428,14 @@ def create_app() -> FastAPI:
         return _rows("SELECT ts, member, port, ema_ms FROM champion_events WHERE ts>=? ORDER BY ts ASC LIMIT 5000", (since,))
 
     @app.get("/api/rescans")
-    def rescans(hours: float = 24, member: str | None = None):
+    def rescans(hours: float = 24, member: Optional[str] = None):
         since = time.time() - hours * 3600
         if member:
             return _rows("SELECT * FROM rescan_events WHERE ts>=? AND member=? ORDER BY ts DESC LIMIT 2000", (since, member))
         return _rows("SELECT * FROM rescan_events WHERE ts>=? ORDER BY ts DESC LIMIT 2000", (since,))
 
     @app.get("/api/timeline")
-    def timeline(limit: int = 300, hours: float = 24, kind: str | None = None, member: str | None = None):
+    def timeline(limit: int = 300, hours: float = 24, kind: Optional[str] = None, member: Optional[str] = None):
         since = time.time() - hours * 3600
         queries = [
             ("champion", "SELECT ts, member, 'champion' AS kind, member || ' → чемпион (порт ' || COALESCE(port, '?') || ', EMA ' || COALESCE(ema_ms, '?') || 'ms)' AS text FROM champion_events"),
@@ -461,7 +462,7 @@ def create_app() -> FastAPI:
         return _rows("SELECT * FROM subscriptions ORDER BY name")
 
     @app.get("/api/nodes")
-    def nodes(sub: str | None = None, country: str | None = None, q: str | None = None,
+    def nodes(sub: Optional[str] = None, country: Optional[str] = None, q: Optional[str] = None,
               limit: int = 200, offset: int = 0):
         where, params = [], []
         if sub:
@@ -503,7 +504,7 @@ def create_app() -> FastAPI:
             (f"%{q}%", limit))
 
     @app.get("/api/member-errors")
-    def member_errors(member: str | None = None, hours: float = 24, limit: int = 500):
+    def member_errors(member: Optional[str] = None, hours: float = 24, limit: int = 500):
         since = time.time() - hours * 3600
         if member:
             return _rows("SELECT ts, member, level, tag, message FROM member_log_errors WHERE member=? AND ts>=? ORDER BY ts DESC LIMIT ?",

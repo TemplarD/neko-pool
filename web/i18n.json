@@ -226,6 +226,10 @@
     "локальные LLM-серверы не найдены": "no local LLM servers found",
     "LLM-пробы запущены — обновится через пару секунд": "LLM probes started — refreshes in a few seconds",
     "поиск локальных LLM-серверов завершён": "local LLM server scan finished",
-    "цели LLM-проб сохранены": "LLM probe targets saved"
+    "цели LLM-проб сохранены": "LLM probe targets saved",
+    "режим анимации: кольцо — вход в центре, подписки вокруг, интернет по внешнему кругу": "animation mode: ring — input in the centre, subscriptions around, internet on the outer circle",
+    "режим анимации сохранён": "animation mode saved",
+    "Схема:": "Layout:",
+    "кольцевая (вход в центре)": "ring (input in the centre)"
   }
 }

@@ -80,6 +80,7 @@ DEFAULT_SETTINGS = {
     "tray_stats_blocks": "champion,counters,members,services,timeline,llm,scan",  # блоки вкладки «Статистика» в трее
     "tray_period_hours": 24,     # период статистики в трее, ч
     "tray_refresh_sec": 5,       # обновление статистики в трее, с
+    "anim_mode": "list",         # режим анимации в трее: list (вход слева) | ring (кольцо)
 }
 
 
