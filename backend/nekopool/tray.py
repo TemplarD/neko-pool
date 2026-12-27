@@ -25,7 +25,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 from . import config  # noqa: E402
 from .client import ApiError, Client  # noqa: E402
 from .i18n import tr  # noqa: E402
-from .uiutil import tray_badge  # noqa: E402
+from .uiutil import relax_x, tray_badge  # noqa: E402
 
 APP_ID = "neko-pool"
 APP_NAME = "NekoPool"
@@ -259,8 +259,8 @@ class PoolCanvas(Gtk.DrawingArea):
         cr.set_source_rgba(0.32, 0.27, 0.5, 0.55)
         cr.set_line_width(1)
         cr.stroke()
-        # масштаб элементов: элементы уменьшаются в узком окне, растут в широком
-        k = max(0.55, min(min(W / 640.0, H / 300.0), 1.35))
+        # базовый масштаб элементов (круг, шрифты, отступы); уточняется ниже под плотность
+        k_raw = max(0.55, min(min(W / 640.0, H / 300.0), 1.35))
 
         st = self.app.state or {}
         status = self.app.status or {}
@@ -271,6 +271,81 @@ class PoolCanvas(Gtk.DrawingArea):
         champ_name = champ.get("name")
         front = (st.get("pool") or {}).get("front_port") or "—"
         members_state = {m.get("member"): m for m in (status.get("members") or [])}
+
+        # ---- инфо по member'ам в условных единицах (k=1): выбираем масштаб и детали ----
+        infos1 = []
+        for s in subs:
+            nm = str(s.get("name") or "")
+            ms = members_state.get(nm) or {}
+            en_ = bool(s.get("enabled"))
+            al_ = bool(ms.get("ok")) if ms else None
+            ci_ = (current or {}).get(nm) or {}
+            srv_ = str(ci_.get("server") or "")
+            if len(srv_) > 13:
+                srv_ = srv_[:12] + "…"
+            pg_ = ms.get("latency_ms")
+            ping_txt_ = f"{pg_} ms" if pg_ is not None else ""
+            infos1.append({
+                "name": nm, "enabled": en_, "alive": al_, "ci": ci_,
+                "country": str(ci_.get("country") or "")[:2].upper(),
+                "server": srv_, "ping_txt": ping_txt_,
+                "has_node": bool(ci_.get("node")),
+                "name_w1": len(nm) * 6.0,
+                "node_w1": 18.0 + ((4.0 + len(ping_txt_) * 4.6) if ping_txt_ else 0.0),
+                "addr_w1": len(srv_) * 4.3 if srv_ else 0.0,
+            })
+
+        # цели умного выбора → бейджи по member'ам (label, tooltip, ширина при k=1)
+        targets = [tt for tt in (smart.get("targets") or []) if tt.get("assign_member")]
+        by_member: dict[str, list] = {}
+        for tt in targets:
+            ams = tt.get("assign_ms")
+            label = str(tt["name"]) + (f" {ams} ms" if ams is not None else "")
+            hosts = tt.get("host_list") or []
+            tip = (f"{tt['name']}: {tt.get('assign_member')}:{tt.get('assign_node')}"
+                   + (f" ({ams} ms)" if ams is not None else "")
+                   + (f"\nURL: {tt.get('url')}" if tt.get("url") else "")
+                   + (f"\nhosts: {', '.join(hosts[:6])}" if hosts else ""))
+            by_member.setdefault(tt["assign_member"], []).append((label, tip, len(label) * 5.6 + 12.0))
+
+        def _widest_badge_row_w1(mb_):
+            best = 0.0
+            for r in range(mb_):
+                ws = [by_member[inf["name"]][r][2] for inf in infos1
+                      if r < len(by_member.get(inf["name"]) or [])]
+                if ws:
+                    best = max(best, sum(ws) + 6.0 * len(ws))
+            return best
+
+        # подбираем самый подробный набор (чип+пинг, адрес, строки бейджей), при
+        # необходимости чуть уменьшая k: суммарная ширина + отступы (208k+70k) ≤ W
+        k = k_raw
+        show_node, show_addr, max_badges, halves = False, False, 0, []
+        for sn_, sa_ in ((True, True), (True, False), (False, False)):
+            h1 = []
+            for inf in infos1:
+                h = 17.0
+                h = max(h, inf["name_w1"] / 2.0)
+                if sn_ and inf["has_node"] and inf["enabled"] and inf["alive"] is not False:
+                    h = max(h, inf["node_w1"] / 2.0)
+                    if sa_ and inf["server"]:
+                        h = max(h, inf["addr_w1"] / 2.0)
+                h1.append(h + 2.0)
+            need_d = sum(2.0 * h for h in h1) + 278.0
+            if W / need_d < 0.62 and (sn_, sa_) != (False, False):
+                continue
+            mb_best = 0
+            need = need_d
+            for mb_ in (3, 2, 1):
+                rw = _widest_badge_row_w1(mb_)
+                if rw and W / max(need_d, rw + 278.0) >= 0.62:
+                    mb_best = mb_
+                    need = max(need_d, rw + 278.0)
+                    break
+            k = max(0.55, min(k_raw, W / need if need > 0 else k_raw))
+            show_node, show_addr, max_badges = sn_, sa_, mb_best
+            halves = [h * k for h in h1]
+            break
 
         # ---- верхняя строка ----
         cr.set_source_rgba(0.80, 0.78, 0.95, 0.95)
@@ -299,21 +374,33 @@ class PoolCanvas(Gtk.DrawingArea):
         cr.move_to(bx + 12 * k, by + 22 * k)
         cr.show_text("вход :" + str(front))
 
-        # ---- member'ы ----
-        n = max(1, len(subs))
-        x0 = bx + bw + 62 * k
-        x1 = max(x0 + 40 * k, W - 96 * k)
+        # ---- member'ы: естественные позиции + мягкое расталкивание ----
+        cnt = len(subs)
+        x0 = bx + bw + 40 * k
+        x1 = max(x0 + 60 * k, W - 70 * k)
         # центральная линия: между заголовком и нижними подписями
         yc = max(110 * k, min(H - 102 * k, H * 0.55))
-        pts = []
-        for i, s in enumerate(subs):
-            x = x0 + (x1 - x0) * (i / max(1, n - 1) if n > 1 else 0.5)
-            pts.append((x, yc, s))
-        # шаг колонок: при плотной раскладке прячем лишние строки, чтобы текст не наезжал
-        sp = (x1 - x0) / max(1, n - 1) if n > 1 else 1e9
-        show_node = sp >= 34 * k          # чип-флаг + пинг
-        show_addr = sp >= 52 * k          # адрес ноды
-        max_badges = 3 if sp >= 62 * k else (2 if sp >= 40 * k else 1)
+
+        # инфо в пикселях (k учтён) + бейджи (ширины в px)
+        infos = []
+        for inf in infos1:
+            d = dict(inf)
+            d["name_w"] = inf["name_w1"] * k
+            d["node_w"] = inf["node_w1"] * k
+            d["addr_w"] = inf["addr_w1"] * k
+            d["chip_w"] = 18 * k
+            d["badges"] = [(lbl, tip, w1 * k) for lbl, tip, w1 in (by_member.get(inf["name"]) or [])]
+            infos.append(d)
+
+        avail = x1 - x0
+
+        desired = [x0 + (x1 - x0) * (idx / max(1, cnt - 1) if cnt > 1 else 0.5)
+                   for idx in range(cnt)]
+        xs = relax_x(desired, halves, x0, x1) if cnt else []
+        pts = [(xs[idx], yc, subs[idx]) for idx in range(cnt)]
+        self._dbg = {"xs": list(xs), "halves": list(halves), "x0": x0, "x1": x1,
+                     "show_node": show_node, "show_addr": show_addr,
+                     "max_badges": max_badges, "badge_pos": {}, "W": W, "H": H, "k": k}
 
         # ---- линии от входа к members: толщина — трафик, точки — соединения ----
         traffic = smart.get("traffic") or {}
@@ -357,11 +444,12 @@ class PoolCanvas(Gtk.DrawingArea):
                 cr.move_to(tx, 26 * k)
                 cr.show_text(f"трафик 20с: {total_b / 1024:.0f} КБ · соед: {int(traffic.get('active') or 0)}")
 
-        for x, y, s in pts:
-            name = s.get("name")
-            enabled = bool(s.get("enabled"))
+        for idx, (x, y, s) in enumerate(pts):
+            inf = infos[idx]
+            name = inf["name"]
+            enabled = inf["enabled"]
             ms = members_state.get(name) or {}
-            alive = bool(ms.get("ok")) if ms else None
+            alive = inf["alive"]
             is_champ = name == champ_name
             # цвет
             if not enabled:
@@ -404,17 +492,13 @@ class PoolCanvas(Gtk.DrawingArea):
                 cr.show_text(note)
 
             # ---- параметры текущей ноды для рабочих: чип-флаг + пинг, ниже адрес ----
-            ci = (current or {}).get(name) or {}
-            if show_node and enabled and alive is not False and ci.get("node"):
-                country = str(ci.get("country") or "")[:2].upper()
-                server = str(ci.get("server") or "")
-                if len(server) > 16:
-                    server = server[:15] + "…"
-                ping = ms.get("latency_ms")
-                ping_txt = f"{ping} ms" if ping is not None else ""
+            if show_node and inf["has_node"] and enabled and alive is not False:
+                country = inf["country"]
+                server = inf["server"]
+                ping_txt = inf["ping_txt"]
                 # строка 1: чип-флажок + пинг
-                chip_w = 18 * k
-                w1 = chip_w + ((4 * k + len(ping_txt) * 4.6 * k) if ping_txt else 0)
+                chip_w = inf["chip_w"]
+                w1 = inf["node_w"]
                 sx = x - w1 / 2
                 self._round_rect(cr, sx, y + 39 * k, chip_w, 12 * k, 4 * k)
                 cr.set_source_rgba(*self._flag_color(country or "??"), 0.95)
@@ -449,24 +533,25 @@ class PoolCanvas(Gtk.DrawingArea):
                     cr.arc(px, py, 2.4 * k, 0, 2 * math.pi)
                     cr.fill()
 
-        # ---- цели умного выбора (бейджи у member'ов): имя + пинг, hover-подсказка ----
-        targets = [tt for tt in (smart.get("targets") or []) if tt.get("assign_member")]
-        by_member: dict[str, list] = {}
-        for tt in targets:
-            ams = tt.get("assign_ms")
-            label = str(tt["name"]) + (f" {ams} ms" if ams is not None else "")
-            hosts = tt.get("host_list") or []
-            tip = (f"{tt['name']}: {tt.get('assign_member')}:{tt.get('assign_node')}"
-                   + (f" ({ams} ms)" if ams is not None else "")
-                   + (f"\nURL: {tt.get('url')}" if tt.get("url") else "")
-                   + (f"\nhosts: {', '.join(hosts[:6])}" if hosts else ""))
-            by_member.setdefault(tt["assign_member"], []).append((label, tip))
+        # ---- бейджи умного выбора у member'ов: расталкиваются по строкам ----
         cr.set_font_size(9.5 * k)
-        for x, y, s in pts:
-            items = by_member.get(s.get("name")) or []
-            for i, (tn, tip) in enumerate(items[:max_badges]):
-                tw = len(tn) * 5.6 * k + 12 * k
-                tx, ty = x - tw / 2, y + 78 * k + i * 16 * k
+        badge_pos: dict = {}
+        for r in range(max_badges):
+            row_items = [(idx, infos[idx]["badges"][r]) for idx in range(cnt)
+                         if r < len(infos[idx]["badges"])]
+            if not row_items:
+                continue
+            des = [xs[idx] for idx, _ in row_items]
+            hs = [bb[2] / 2 + 4 * k for _, bb in row_items]
+            rxs = relax_x(des, hs, x0, x1)
+            for (idx, _bb), rx in zip(row_items, rxs):
+                badge_pos[(idx, r)] = rx
+        self._dbg["badge_pos"] = dict(badge_pos)
+        for idx in range(cnt):
+            x, y = xs[idx], yc
+            for r, (tn, tip, tw) in enumerate(infos[idx]["badges"][:max_badges]):
+                tx = badge_pos.get((idx, r), x) - tw / 2
+                ty = y + 78 * k + r * 16 * k
                 self._round_rect(cr, tx, ty, tw, 13 * k, 5 * k)
                 cr.set_source_rgba(0.25, 0.55, 0.45, 0.75)
                 cr.fill()
@@ -778,6 +863,7 @@ class SettingsWindow(Gtk.Window):
         sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         tv = Gtk.TextView()
         tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        sw.set_shadow_type(Gtk.ShadowType.IN)
         tv.get_buffer().set_text("\n".join(f"{t.get('name', '')} {t.get('url', '')}" for t in cur))
         sw.add(tv)
         area.pack_start(sw, True, True, 0)
@@ -1033,6 +1119,7 @@ class SettingsWindow(Gtk.Window):
         sw_src = Gtk.ScrolledWindow()
         sw_src.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         sw_src.set_min_content_height(56)
+        sw_src.set_shadow_type(Gtk.ShadowType.IN)   # видимая рамка поля ввода подписки
         self.ent_source = Gtk.TextView()
         self.ent_source.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         self.ent_source.set_left_margin(4)
@@ -1740,6 +1827,7 @@ class SettingsWindow(Gtk.Window):
         sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         tv = Gtk.TextView()
         tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        sw.set_shadow_type(Gtk.ShadowType.IN)
         tv.get_buffer().set_text("\n".join(self._bypass_list))
         sw.add(tv)
         area.pack_start(sw, True, True, 0)
