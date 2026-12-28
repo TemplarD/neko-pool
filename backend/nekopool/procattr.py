@@ -10,9 +10,8 @@ from __future__ import annotations
 import os
 import time
 
-_CACHE = {"ts": 0.0, "ports": {}}
-_TTL = 1.0          # как часто перечитывать /proc даже при промахах
-_TTL_OK = 4.0       # если недавно нашли — верим кэшу
+_CACHE = {"ts": 0.0, "ports": {}, "miss_ts": 0.0}
+_MISS_TTL = 0.25    # не чаще 4 перестроек /proc в секунду при промахах
 
 
 def _parse_tcp_files():
@@ -91,8 +90,9 @@ def app_for_peer(peer) -> str:
     name = ports.get(port, "")
     if name:
         return name
-    age = now - _CACHE["ts"]
-    if age > (_TTL if not ports else _TTL_OK):
+    # промах: перечитываем /proc (с ограничением частоты), затем ещё раз ищем порт
+    if now - _CACHE["miss_ts"] >= _MISS_TTL:
+        _CACHE["miss_ts"] = now
         _CACHE["ts"] = now
         _CACHE["ports"] = ports = _build()
         name = ports.get(port, "")
