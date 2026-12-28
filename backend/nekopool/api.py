@@ -236,6 +236,14 @@ def create_app() -> FastAPI:
             "hosts": sorted(host_list, key=lambda x: x["bytes"], reverse=True)[:12],
         }
 
+    def _traffic_period(conn) -> dict:
+        """Объём трафика за период (дней из настроек) — для подписи у анимации."""
+        try:
+            days = int(control.settings().get("traffic_period_days") or 7)
+        except Exception:
+            days = 7
+        return {"days": days, "bytes": smart.traffic_for_days(conn, days)}
+
     @app.get("/api/smart")
     def smart_state(sites_period: str = "all", from_ts: Optional[float] = None, to_ts: Optional[float] = None):
         conn = _smart_db()
@@ -248,6 +256,7 @@ def create_app() -> FastAPI:
                 "targets": smart.list_targets(conn),
                 "sites": smart.frequent_sites(conn, limit=30, min_hits=1, since=since, until=until),
                 "sites_period": sites_period,
+                "traffic_period": _traffic_period(conn),
                 "threshold": control.settings().get("auto_site_threshold"),
                 "routes": [{"suffix": s, "port": p, "target": t} for s, p, t in smart.routes(conn)],
                 "health": _member_health(),
@@ -635,6 +644,24 @@ def create_app() -> FastAPI:
                     _set_probe_targets(cur)
             return {"ok": True, "found": found, "added": added, "targets": _probe_targets()}
         return _safe(do)
+
+    @app.get("/api/help")
+    def api_help(lang: str = "ru"):
+        """О программе для вкладки «Помощь»: версия, справка и лог изменений (текстом)."""
+        from . import __version__
+
+        def _read(name: str) -> str:
+            fp = config.docs_file(name)
+            if fp is None:
+                return ""
+            try:
+                return fp.read_text(encoding="utf-8")
+            except OSError:
+                return ""
+
+        help_name = "HELP.en.md" if (lang or "").lower().startswith("en") else "HELP.md"
+        return {"version": __version__, "help": _read(help_name), "changelog": _read("CHANGELOG.md"),
+                "repo": "https://github.com/TemplarD/neko-pool"}
 
     @app.get("/api/params")
     def params():

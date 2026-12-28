@@ -40,6 +40,10 @@ done
 
 # 3. web-ассеты и иконка
 cp -r "$REPO/web" "$STAGE/opt/neko-pool/web"
+# 3a. документация (вкладка «Помощь»: справка + лог изменений)
+mkdir -p "$STAGE/opt/neko-pool/docs"
+cp "$REPO"/docs/*.md "$STAGE/opt/neko-pool/docs/"
+cp "$REPO/CHANGELOG.md" "$STAGE/opt/neko-pool/CHANGELOG.md"
 install -m 644 "$REPO/assets/neko-pool.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/neko-pool.svg"
 install -m 644 "$REPO/assets/neko-pool.svg" "$STAGE/usr/share/neko-pool/neko-pool.svg"
 

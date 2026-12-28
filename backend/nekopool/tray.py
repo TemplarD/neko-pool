@@ -23,7 +23,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
-from . import config  # noqa: E402
+from . import __version__, config  # noqa: E402
 from .client import ApiError, Client  # noqa: E402
 from .i18n import tr  # noqa: E402
 from .uiutil import relax_x, tray_badge  # noqa: E402
@@ -177,29 +177,76 @@ def _sanitize_target_name(host: str) -> str:
 
 # ============================ Анимация пула ============================
 
-class _TextSafeCairo:
-    """Обёртка над cairo.Context: после show_text сбрасывает текущий путь.
+def fmt_speed(bps: float, lang: str = "ru") -> str:
+    """Скорость (Б/с) → «1.2 КБ/с» (единицы локализуются)."""
+    try:
+        bps = float(bps or 0)
+    except (TypeError, ValueError):
+        bps = 0.0
+    if bps >= 1024 * 1024:
+        return f"{bps / 1024 / 1024:.2f} {tr(lang, 'МБ/с')}"
+    if bps >= 1024:
+        return f"{bps / 1024:.1f} {tr(lang, 'КБ/с')}"
+    return f"{bps:.0f} {tr(lang, 'Б/с')}"
 
-    cairo_show_text оставляет контуры глифов в текущем пути; следующие arc()/stroke()/fill()
-    захватывают глифы: от последней надписи к кругу «Интернет» тянется лишняя линия
-    («полоса к названию»), а с even-odd ещё и заливался клин-треугольник.
+
+def fmt_bytes(n, lang: str = "ru") -> str:
+    """Байты → «960 МБ» / «1.02 ГБ» (единицы локализуются)."""
+    try:
+        v = float(n or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    if v >= 1024 ** 3:
+        return f"{v / 1024 ** 3:.2f} {tr(lang, 'ГБ')}"
+    if v >= 1024 ** 2:
+        return f"{v / 1024 ** 2:.0f} {tr(lang, 'МБ')}"
+    if v >= 1024:
+        return f"{v / 1024:.0f} {tr(lang, 'КБ')}"
+    return f"{v:.0f} {tr(lang, 'Б')}"
+
+
+class _TextSafeCairo:
+    """Обёртка над cairo.Context: сброс пути после show_text + тёмная обводка под текстом.
+
+    1) cairo_show_text оставляет контуры глифов в текущем пути; следующие arc()/stroke()/fill()
+       захватывают глифы (линия от надписи к кругу, клин-треугольник) — после текста new_path().
+    2) Текст рисуется с тёмным «хало» (обводка фона), чтобы подписи читались, даже если
+       частично перекрываются соседними (круговая анимация).
     """
 
-    __slots__ = ("_cr",)
+    __slots__ = ("_cr", "_fs")
 
     def __init__(self, cr):
         self._cr = cr
+        self._fs = 12.0
 
     def __getattr__(self, name):
         return getattr(self._cr, name)
 
+    def set_font_size(self, size):
+        try:
+            self._fs = float(size)
+        except (TypeError, ValueError):
+            pass
+        self._cr.set_font_size(size)
+
     def show_text(self, text):
-        self._cr.show_text(text)
-        self._cr.new_path()
+        cr = self._cr
+        cr.text_path(text)
+        if text:
+            cr.save()
+            cr.set_source_rgba(0.065, 0.06, 0.115, 0.82)
+            cr.set_line_width(max(1.6, self._fs * 0.27))
+            cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            cr.stroke_preserve()
+            cr.restore()
+        cr.fill()
+        cr.new_path()
 
     def show_layout(self, layout):
-        self._cr.show_layout(layout)
-        self._cr.new_path()
+        cr = self._cr
+        cr.show_layout(layout)
+        cr.new_path()
 
 
 class PoolCanvas(Gtk.DrawingArea):
@@ -264,7 +311,10 @@ class PoolCanvas(Gtk.DrawingArea):
             self._dyn_state = st
         freeze = freeze or ()
         out = {}
-        kk = 1.0 - math.exp(-dt * 4.0)
+        kk = 1.0 - math.exp(-dt * 3.0)
+        # ограничение скорости: даже при перестройке раскладки узлы плавно «плывут»,
+        # а не прыгают на новое место за пару кадров
+        max_step = max(16.0, 150.0 * min(dt, 0.2))
         for key, (tx, ty) in targets:
             cur = st.get(key)
             if cur is None:
@@ -274,8 +324,15 @@ class PoolCanvas(Gtk.DrawingArea):
                 ph = (hash(key) % 628) / 100.0
                 wx = self.DRIFT_AMP * math.sin(t * 0.8 + ph)
                 wy = self.DRIFT_AMP * 0.7 * math.sin(t * 1.15 + ph * 1.7 + 1.1)
-                cur[0] += (tx + wx - cur[0]) * kk
-                cur[1] += (ty + wy - cur[1]) * kk
+                nx_ = cur[0] + (tx + wx - cur[0]) * kk
+                ny_ = cur[1] + (ty + wy - cur[1]) * kk
+                dx_, dy_ = nx_ - cur[0], ny_ - cur[1]
+                dd = math.hypot(dx_, dy_)
+                if dd > max_step:
+                    sc_ = max_step / dd
+                    dx_ *= sc_; dy_ *= sc_
+                cur[0] += dx_
+                cur[1] += dy_
             out[key] = cur
         # отталкивание близких соседей (свип по x, чтобы не O(n²) на 1000 подписок)
         n = len(targets)
@@ -408,14 +465,28 @@ class PoolCanvas(Gtk.DrawingArea):
         cr.set_font_size(size)
         return float(cr.text_extents(text)[2])
 
-    @staticmethod
-    def _fmt_speed(bps: float) -> str:
-        """Скорость в Б/с → читаемо (Б/с, КБ/с, МБ/с)."""
-        if bps >= 1024 * 1024:
-            return f"{bps / 1024 / 1024:.2f} МБ/с"
-        if bps >= 1024:
-            return f"{bps / 1024:.1f} КБ/с"
-        return f"{bps:.0f} Б/с"
+    def _fmt_speed(self, bps: float) -> str:
+        """Скорость в Б/с → читаемо (Б/с, КБ/с, МБ/с), с локалью."""
+        return fmt_speed(bps, getattr(self.app, "lang", "ru"))
+
+    def _traffic_summary(self, traffic, tmembers, smart) -> str:
+        """Строка у анимации: скорость · объём за окно · соединения · объём за период (дни)."""
+        lang = getattr(self.app, "lang", "ru")
+        total_b = sum(int(v.get("bytes") or 0) for v in tmembers.values())
+        win_s = float(traffic.get("window_s") or 20)
+        speed = total_b / win_s if win_s > 0 else 0.0
+        parts = [f"≈ {fmt_speed(speed, lang)}",
+                 f"{fmt_bytes(total_b, lang)}/{win_s:.0f}{tr(lang, 'с')}",
+                 f"{tr(lang, 'соед:')} {int(traffic.get('active') or 0)}"]
+        tp = (smart or {}).get("traffic_period") or {}
+        try:
+            days_ = int(tp.get("days") or 0)
+            bytes_ = int(tp.get("bytes") or 0)
+        except (TypeError, ValueError):
+            days_, bytes_ = 0, 0
+        if days_ > 0:
+            parts.append(f"{tr(lang, 'за')} {days_} {tr(lang, 'дн:')} {fmt_bytes(bytes_, lang)}")
+        return " · ".join(parts)
 
     def tr_lang(self, text: str) -> str:
         return tr(getattr(self.app, "lang", "ru"), text)
@@ -550,7 +621,7 @@ class PoolCanvas(Gtk.DrawingArea):
                 "name_w1": name_w1,
                 "node_w1": node_w1 if (ci_.get("node") and en_ and al_ is not False) else 0.0,
                 "addr_w1": self._tw(cr, srv_, 8.3) if srv_ else 0.0,
-                "star_w1": self._tw(cr, "★ чемпион", 9.5) if nm == champ_name else 0.0,
+                "star_w1": self._tw(cr, self.tr_lang("★ чемпион"), 9.5) if nm == champ_name else 0.0,
                 "note_w1": self._tw(cr, note_txt, 8.5) if (en_ and al_ is None) else 0.0,
                 "tip": "\n".join(tip_lines),
             })
@@ -581,6 +652,7 @@ class PoolCanvas(Gtk.DrawingArea):
             self._dyn_mode = mode_
             self._dyn_state = {}
             self._dyn_t = t
+            self._prio_prev = {}
         if mode_ == "ring":
             self._draw_ring(cr, ctx)
         else:
@@ -592,17 +664,18 @@ class PoolCanvas(Gtk.DrawingArea):
         cr.set_source_rgba(0.80, 0.78, 0.95, 0.95)
         cr.set_font_size(13 * k)
         cr.move_to(18 * k, 26 * k)
-        cr.show_text(f"Приложения → 127.0.0.1:{ctx['front']}")
+        cr.show_text(f"{self.tr_lang('Приложения')} → 127.0.0.1:{ctx['front']}")
         cr.set_font_size(11.5 * k)
         cr.set_source_rgba(0.62, 0.59, 0.82, 0.95)
         champ = ctx["champ"]
         if ctx["champ_name"]:
             ms = champ.get("ms")
             cr.move_to(18 * k, 45 * k)
-            cr.show_text(f"чемпион: {ctx['champ_name']}" + (f" · EMA {ms} ms" if ms is not None else ""))
+            cr.show_text(f"{self.tr_lang('чемпион')}: {ctx['champ_name']}"
+                         + (f" · EMA {ms} ms" if ms is not None else ""))
         else:
             cr.move_to(18 * k, 45 * k)
-            cr.show_text("чемпион: нет данных")
+            cr.show_text(self.tr_lang("чемпион: нет данных"))
 
     # ---------------- режим «список» (вход слева, подписки в ряд) ----------------
 
@@ -613,11 +686,16 @@ class PoolCanvas(Gtk.DrawingArea):
         champ_name, front = ctx["champ_name"], ctx["front"]
         cnt = len(subs)
 
-        def _halves(show_node_, show_addr_):
+        def _halves(show_node_, show_addr_, mb_=0):
             hs = []
             for inf in infos1:
                 h = R1
                 h = max(h, inf["name_w1"] / 2.0, inf["star_w1"] / 2.0, inf["note_w1"] / 2.0)
+                if mb_:
+                    # бейджи привязаны к узлу — их ширина входит в «полуширину» соседа,
+                    # поэтому relax_x раздвигает сами узлы, а бейджи едут вместе с ними
+                    for _b in (by_member.get(inf["name"]) or [])[:mb_]:
+                        h = max(h, _b[2] / 2.0)
                 if show_node_ and inf["node_w1"]:
                     h = max(h, inf["node_w1"] / 2.0)
                     if show_addr_ and inf["server"]:
@@ -625,35 +703,25 @@ class PoolCanvas(Gtk.DrawingArea):
                 hs.append(h + 2.0)
             return hs
 
-        def _widest_badge_row_w1(mb_):
-            best = 0.0
-            for r in range(mb_):
-                ws = [by_member[inf["name"]][r][2] for inf in infos1
-                      if r < len(by_member.get(inf["name"]) or [])]
-                if ws:
-                    best = max(best, sum(ws) + 6.0 * len(ws))
-            return best
-
         k = k_raw
         show_node, show_addr, max_badges = False, False, 0
-        h1 = _halves(False, False)
+        h1 = _halves(False, False, 0)
+        chosen_ = False
         for sn_, sa_ in ((True, True), (True, False), (False, False)):
-            h1_ = _halves(sn_, sa_)
-            need_d = k_n * sum(2.0 * h for h in h1_) + 348.0
-            k_fit = min(k_raw, W / need_d if need_d > 0 else k_raw)
-            if (sn_, sa_) != (False, False) and k_fit * k_n < 0.55:
-                continue
-            mb_best, need = 0, need_d
-            for mb_ in (3, 2, 1):
-                rw = _widest_badge_row_w1(mb_)
-                need_b = max(need_d, k_n * rw + 348.0)
-                if rw and min(k_raw, W / need_b) * k_n >= 0.48:
-                    mb_best = mb_
-                    need = need_b
-                    break
-            k = max(0.55, k_fit if (sn_, sa_) != (False, False) or mb_best == 0 else min(k_raw, W / need))
-            show_node, show_addr, max_badges, h1 = sn_, sa_, mb_best, h1_
-            break
+            for mb_ in ((3, 2, 1, 0) if sn_ else (0,)):
+                h1_ = _halves(sn_, sa_, mb_)
+                need_d = k_n * sum(2.0 * h for h in h1_) + 348.0
+                k_fit = min(k_raw, W / need_d if need_d > 0 else k_raw)
+                if (sn_, sa_) != (False, False) and k_fit * k_n < 0.55:
+                    continue
+                if mb_ > 0 and k_fit * k_n < 0.48:
+                    continue
+                k = max(0.55, k_fit)
+                show_node, show_addr, max_badges, h1 = sn_, sa_, mb_, h1_
+                chosen_ = True
+                break
+            if chosen_:
+                break
         km = k * k_n
         text_ok = km >= 0.42
         if not text_ok:
@@ -671,7 +739,7 @@ class PoolCanvas(Gtk.DrawingArea):
         cr.set_source_rgba(0.95, 0.94, 1.0, 1.0)
         cr.set_font_size(12 * k)
         cr.move_to(bx + 12 * k, by + 22 * k)
-        cr.show_text("вход :" + str(front))
+        cr.show_text(self.tr_lang("вход") + " :" + str(front))
 
         # симметричные поля слева/справа (небольшой зазор от бокса входа) →
         # ряд подписок ровно по центру окна
@@ -766,12 +834,9 @@ class PoolCanvas(Gtk.DrawingArea):
                     cr.arc(px, py, (2.0 + (0.6 if nbytes > 30000 else 0.0)) * k, 0, 2 * math.pi)
                     cr.fill()
         if traffic:
-            total_b = sum(int(v.get("bytes") or 0) for v in tmembers.values())
-            win_s = float(traffic.get("window_s") or 20)
-            speed = total_b / win_s if win_s > 0 else 0.0
             cr.set_font_size(10 * k)
             cr.set_source_rgba(0.55, 0.80, 0.70, 0.9)
-            txt = f"≈ {self._fmt_speed(speed)} · {total_b / 1024:.0f} КБ/{win_s:.0f}с · соед: {int(traffic.get('active') or 0)}"
+            txt = self._traffic_summary(traffic, tmembers, ctx.get("smart") or {})
             tw_ = self._tw(cr, txt, 10 * k)
             tx = W - tw_ - 16 * k
             if tx > 200 * k:
@@ -797,9 +862,10 @@ class PoolCanvas(Gtk.DrawingArea):
             if is_champ and text_ok:
                 cr.set_font_size(9.5 * km)
                 cr.set_source_rgba(0.93, 0.78, 0.35, 0.95)
-                sw_ = self._tw(cr, "★ чемпион", 9.5 * km)
+                star_txt = self.tr_lang("★ чемпион")
+                sw_ = self._tw(cr, star_txt, 9.5 * km)
                 cr.move_to(x - sw_ / 2, y - (R1 + 7) * km)
-                cr.show_text("★ чемпион")
+                cr.show_text(star_txt)
             if inf["enabled"] and inf["alive"] is None and text_ok:
                 cr.set_font_size(8.5 * km)
                 cr.set_source_rgba(0.82, 0.68, 0.33, 0.95)
@@ -833,22 +899,15 @@ class PoolCanvas(Gtk.DrawingArea):
         badge_pos: dict = {}
         if max_badges and text_ok:
             cr.set_font_size(9.5 * km)
-            for r in range(max_badges):
-                row_items = [(idx, infos[idx]["badges"][r]) for idx in range(cnt)
-                             if r < len(infos[idx]["badges"])]
-                if not row_items:
-                    continue
-                des = [xs[idx] for idx, _ in row_items]
-                hs = [bb[2] / 2 + 4 * km for _, bb in row_items]
-                rxs = relax_x(des, hs, x0, x1)
-                for (idx, _bb), rx in zip(row_items, rxs):
-                    badge_pos[(idx, r)] = rx
+            for idx in range(cnt):
+                for r in range(min(max_badges, len(infos[idx]["badges"]))):
+                    badge_pos[(idx, r)] = xs[idx]     # привязаны к центру подписки
         if text_ok:
             for idx in range(cnt):
                 dxb, dyb = offs.get(idx, (0.0, 0.0))
                 x, y = xs[idx] + dxb, ys[idx] + dyb
                 for r, (tn, tip, tw) in enumerate(infos[idx]["badges"][:max_badges]):
-                    tx = badge_pos.get((idx, r), xs[idx]) + dxb - tw / 2
+                    tx = x - tw / 2
                     ty = y + (R1 + 61) * km + r * 16 * km
                     self._round_rect(cr, tx, ty, tw, 13 * km, 5 * km)
                     cr.set_source_rgba(0.25, 0.55, 0.45, 0.75)
@@ -887,9 +946,10 @@ class PoolCanvas(Gtk.DrawingArea):
             cr.fill()
         cr.set_source_rgba(0.62, 0.59, 0.82, 0.9)
         cr.set_font_size(11.5 * k)
-        itw = self._tw(cr, "Интернет", 11.5 * k)
+        net_txt = self.tr_lang("Интернет")
+        itw = self._tw(cr, net_txt, 11.5 * k)
         cr.move_to(W - itw - 20 * k, 70 * k)
-        cr.show_text("Интернет")
+        cr.show_text(net_txt)
 
     # ---------------- режим «кольцо» (вход в центре, подписки вокруг) ----------------
 
@@ -930,7 +990,7 @@ class PoolCanvas(Gtk.DrawingArea):
                 bw_ = (badges_w1 or {}).get(inf["name"]) or []
                 if detail >= 2 and bw_:
                     w = max(w, max(bw_[:2]))
-                slot = (w + 10.0) * ks
+                slot = (w + 14.0) * ks
                 if taken and used + slot > arc_cap:
                     break
                 taken.append(i)
@@ -1007,16 +1067,26 @@ class PoolCanvas(Gtk.DrawingArea):
         # «красные» (не отвечает/выключена) — в конец, наружу. Квантизация лог-шкалой, чтобы
         # мелкие колебания трафика не тасовали кольца постоянно.
         prios = {}
+        prev_p = getattr(self, "_prio_prev", None)
+        if prev_p is None:
+            prev_p = {}
+            self._prio_prev = prev_p
         for i_, inf_ in enumerate(infos1):
             tm_ = tmembers.get(inf_["name"]) or {}
             b_ = int(tm_.get("bytes") or 0)
             c_ = int(tm_.get("conns") or 0)
             if not inf_["enabled"] or inf_["alive"] is False:
-                prios[i_] = -1
+                raw_ = -1
             elif b_ > 0 or c_ > 0:
-                prios[i_] = 1 + int(min(40, math.log2(1.0 + b_ + c_ * 2048)))
+                raw_ = 1 + int(min(40, math.log2(1.0 + b_ + c_ * 2048)))
             else:
-                prios[i_] = 0
+                raw_ = 0
+            # гистерезис ±1: мелкие колебания трафика не тасуют кольца
+            old_ = prev_p.get(inf_["name"])
+            if old_ is not None and abs(raw_ - old_) <= 1:
+                raw_ = old_
+            prev_p[inf_["name"]] = raw_
+            prios[i_] = raw_
         by_member = ctx.get("by_member") or {}
         badges_w1 = {inf["name"]: [b[2] for b in (by_member.get(inf["name"]) or [])] for inf in infos1}
         ks_c = k_raw * 1.05 * max(0.5, min(1.0, k_n))
@@ -1041,7 +1111,7 @@ class PoolCanvas(Gtk.DrawingArea):
         cr.set_source_rgba(0.95, 0.94, 1.0, 1.0)
         f1 = max(5.0, 11.5 * (best[0] if best else 0.6))
         cr.set_font_size(f1)
-        s1 = "вход"
+        s1 = self.tr_lang("вход")
         w1 = cr.text_extents(s1)[2]
         cr.move_to(cx - w1 / 2, cy - rc * 0.10)
         cr.show_text(s1)
@@ -1055,7 +1125,7 @@ class PoolCanvas(Gtk.DrawingArea):
             cr.set_source_rgba(0.62, 0.59, 0.82, 0.9)
             cr.set_font_size(11 * k_raw)
             cr.move_to(cx + rc + 14 * k_raw, cy + 4 * k_raw)
-            cr.show_text("подписок нет")
+            cr.show_text(self.tr_lang("подписок нет"))
             self._dbg = {"mode": "ring", "W": W, "H": H}
             return
         if best is None:
@@ -1201,14 +1271,15 @@ class PoolCanvas(Gtk.DrawingArea):
             if is_champ and detail >= 1:
                 cr.set_font_size(9.5 * ks)
                 cr.set_source_rgba(0.93, 0.78, 0.35, 0.95)
-                sw_ = self._tw(cr, "★ чемпион", 9.5 * ks)
+                star_txt = self.tr_lang("★ чемпион")
+                sw_ = self._tw(cr, star_txt, 9.5 * ks)
                 if abs(uy) <= 0.5:
-                    cr.move_to(x - sw_ / 2, y - Rpx - 20 * ks)
+                    cr.move_to(x - sw_ / 2, y - Rpx - 15 * ks)
                 elif uy < 0:      # узел сверху — звезда под ним (имя уже над кругом)
-                    cr.move_to(x - sw_ / 2, y + Rpx + 42 * ks)
+                    cr.move_to(x - sw_ / 2, y + Rpx + 34 * ks)
                 else:
-                    cr.move_to(x - sw_ / 2, y - Rpx - 24 * ks)
-                cr.show_text("★ чемпион")
+                    cr.move_to(x - sw_ / 2, y - Rpx - 17 * ks)
+                cr.show_text(star_txt)
             # бейджи умных целей (как в списке)
             bws = by_member.get(name) or []
             if detail >= 2 and bws:
@@ -1255,9 +1326,10 @@ class PoolCanvas(Gtk.DrawingArea):
         cr.set_source_rgba(0.62, 0.70, 0.92, 0.95)
         f_net = max(5.0, 11.5 * ks)
         cr.set_font_size(f_net)
-        itw = cr.text_extents("Интернет")[2]
+        net_txt = self.tr_lang("Интернет")
+        itw = cr.text_extents(net_txt)[2]
         cr.move_to(cx - itw / 2, cy - R_net - 5 * ks)
-        cr.show_text("Интернет")
+        cr.show_text(net_txt)
         # ---- вокруг круга: живое свечение-градиент, зависит от скорости ----
         # скорость сглаживаем (EMA), поэтому интенсивность плавно переходит к новому значению
         spd_target = 0.0
@@ -1298,10 +1370,7 @@ class PoolCanvas(Gtk.DrawingArea):
 
         # ---- скорость и объём трафика в углу (снаружи круга) ----
         if traffic:
-            total_b = sum(int(v.get("bytes") or 0) for v in tmembers.values())
-            win_s = float(traffic.get("window_s") or 20)
-            txt = (f"≈ {self._fmt_speed(total_b / win_s if win_s else 0)} · "
-                   f"{total_b / 1024:.0f} КБ/{win_s:.0f}с · соед: {int(traffic.get('active') or 0)}")
+            txt = self._traffic_summary(traffic, tmembers, ctx.get("smart") or {})
             cr.set_font_size(10 * k_raw)
             cr.set_source_rgba(0.55, 0.80, 0.70, 0.9)
             tw_ = self._tw(cr, txt, 10 * k_raw)
@@ -1359,6 +1428,7 @@ class SettingsWindow(Gtk.Window):
         self._build_tab_subs()
         self._build_tab_smart()
         self._build_tab_settings()
+        self._build_tab_help()
 
         self.lbl_msg = Gtk.Label(label="")
         self.lbl_msg.set_xalign(0)
@@ -1425,7 +1495,27 @@ class SettingsWindow(Gtk.Window):
         self.ov_stack = Gtk.Stack()
         self.ov_stack.add_named(self.canvas, "anim")
         self.ov_stack.add_named(self.lite_box, "lite")
-        box.pack_start(self.ov_stack, True, True, 0)
+        self.ov_box = Gtk.Box(spacing=6)
+        self.ov_box.pack_start(self.ov_stack, True, True, 0)
+        # индикаторы сбоку от анимации: чем сейчас работает пул — службой или супервизором
+        self.mode_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.mode_box.set_valign(Gtk.Align.START)
+        self.lbl_mode_svc = Gtk.Label(label="")
+        self.lbl_mode_svc.get_style_context().add_class("stat-chip")
+        self.lbl_mode_svc.set_tooltip_text(self.t(
+            "Служба пула (systemd --user proxy-pool.service): отдельный процесс под systemd — работает, "
+            "даже когда трей закрыт; автозапуск при входе; перезапуск при падении. Загорается, когда "
+            "пул работает через службу."))
+        self.lbl_mode_sup = Gtk.Label(label="")
+        self.lbl_mode_sup.get_style_context().add_class("stat-chip")
+        self.lbl_mode_sup.set_tooltip_text(self.t(
+            "Встроенный супервизор NekoPool: менеджер пула работает внутри приложения (трея), systemd не "
+            "нужен; останавливается вместе с приложением. На Windows используется всегда. Загорается, "
+            "когда пул работает через супервизор."))
+        self.mode_box.pack_start(self.lbl_mode_svc, False, False, 0)
+        self.mode_box.pack_start(self.lbl_mode_sup, False, False, 0)
+        self.ov_box.pack_start(self.mode_box, False, False, 0)
+        box.pack_start(self.ov_box, True, True, 0)
 
         self.lbl_svc = Gtk.Label(label="")
         self.lbl_svc.set_xalign(0)
@@ -2017,6 +2107,13 @@ class SettingsWindow(Gtk.Window):
                 lbl.set_line_wrap(True)     # подписи переносятся → нет горизонтальной прокрутки
             return (lbl, widget)
 
+        def mk_sub(text):
+            """Подзаголовок подкатегории (зелёный, на всю ширину строки)."""
+            lbl = self._sect(text)
+            lbl.set_margin_top(6)
+            lbl._full_row = True
+            return (None, lbl)
+
         # ---- Hiddify ----
         frame_h = Gtk.Frame()
         frame_h.set_label_widget(self._sect("Hiddify"))
@@ -2052,15 +2149,14 @@ class SettingsWindow(Gtk.Window):
         self.spin_svc_int.set_range(30, 86400)
         self.spin_front = Gtk.SpinButton()
         self.spin_front.set_range(1024, 65535)
-        b_save_pool = Gtk.Button(label="Сохранить параметры пула")
-        b_save_pool.connect("clicked", self._on_save_pool)
         self._items_p = [
+            mk_sub("Проверки"),
             mk_item("Интервал проверки, с:", self.spin_check_int),
             mk_item("Таймаут проверки, с:", self.spin_check_to),
             mk_item("Check URL:", self.ent_check_url),
             mk_item("Проверка сервисов, с:", self.spin_svc_int),
+            mk_sub("Выход"),
             mk_item("Порт выхода (front):", self.spin_front),
-            (None, b_save_pool),
         ]
         frame_p.add(self.grid_p)
         box.pack_start(frame_p, False, False, 0)
@@ -2082,8 +2178,6 @@ class SettingsWindow(Gtk.Window):
         self.chk_notify = Gtk.CheckButton(label="Уведомления")
         self.chk_autostart = Gtk.CheckButton(label="Автозапуск")
         self.chk_supervisor = Gtk.CheckButton(label="Супервизор пула")
-        lbl_blk = Gtk.Label(label="Показывать в «Статистике»:")
-        lbl_blk.set_xalign(0)
         self.blk_checks = {}
         for key, lab in (("champion", "Чемпион"), ("counters", "Счётчики"), ("members", "Members"),
                          ("services", "Сервисы"), ("timeline", "Хроника событий"),
@@ -2099,13 +2193,16 @@ class SettingsWindow(Gtk.Window):
         self.spin_logs_mb = Gtk.SpinButton()
         self.spin_logs_mb.set_range(0, 100000)
         self.spin_logs_mb.set_increments(5, 50)
+        self.spin_traffic_days = Gtk.SpinButton()
+        self.spin_traffic_days.set_range(1, 365)
+        self.spin_traffic_days.set_increments(1, 7)
         self.chk_lite = Gtk.CheckButton(label="Текстовый режим")
         self.lbl_storage = Gtk.Label(label="")
         self.lbl_storage.set_xalign(0)
         self.lbl_storage.set_line_wrap(True)
         for sp_ in (self.spin_check_int, self.spin_check_to, self.spin_svc_int, self.spin_smart_int,
                     self.spin_smart_topk, self.spin_threshold, self.spin_tray_period, self.spin_tray_refresh,
-                    self.spin_hist_mb, self.spin_logs_mb, self.spin_smart_port):
+                    self.spin_hist_mb, self.spin_logs_mb, self.spin_traffic_days, self.spin_smart_port):
             sp_.set_width_chars(8)
         # подписи чекбоксов — с многоточием и ограничением ширины, чтобы не наезжали на соседей
         for cb_ in (self.chk_notify, self.chk_autostart, self.chk_supervisor, self.chk_lite,
@@ -2114,26 +2211,28 @@ class SettingsWindow(Gtk.Window):
             if isinstance(lab_, Gtk.Label):
                 lab_.set_ellipsize(Pango.EllipsizeMode.END)
                 lab_.set_max_width_chars(20)
-        b_save_app = Gtk.Button(label="Сохранить настройки")
-        b_save_app.connect("clicked", self._on_save_app)
         self._item_hist = mk_item("Лимит истории, МБ (0 — без лимита):", self.spin_hist_mb)
         self._items_a = [
+            mk_sub("Умный выбор"),
             mk_item("Умный: интервал, с:", self.spin_smart_int),
             mk_item("Топ-K кандидатов:", self.spin_smart_topk),
             mk_item("Порог «частого» сайта:", self.spin_threshold),
+            mk_sub("Интерфейс"),
             mk_item("Язык:", self.combo_lang),
             (None, self.chk_notify),
+            (None, self.chk_lite),
+            mk_sub("Трей и статистика"),
             (None, self.chk_autostart),
             (None, self.chk_supervisor),
-            (None, self.chk_lite),
-            (None, lbl_blk),
-        ] + [(None, cb) for cb in self.blk_checks.values()] + [
             mk_item("Период статистики, ч:", self.spin_tray_period),
             mk_item("Обновление статистики, с:", self.spin_tray_refresh),
+            mk_sub("Блоки вкладки «Статистика»"),
+        ] + [(None, cb) for cb in self.blk_checks.values()] + [
+            mk_sub("Хранение и трафик"),
             self._item_hist,
             mk_item("Лимит логов, МБ (0 — без лимита):", self.spin_logs_mb),
+            mk_item("Период трафика, дн:", self.spin_traffic_days),
             (None, self.lbl_storage),
-            (None, b_save_app),
         ]
         frame_a.add(self.grid_a)
         box.pack_start(frame_a, False, False, 0)
@@ -2161,14 +2260,19 @@ class SettingsWindow(Gtk.Window):
             "Остановить службу, отключить автозапуск и удалить её юнит."))
         self.btn_unit_remove.connect("clicked", lambda *_: self._on_pool_unit("remove"))
         row_s.pack_start(self.btn_unit_remove, False, False, 0)
-        self.btn_unit_toggle = Gtk.ToggleButton(label=self.t("Включена"))
+        self.btn_unit_toggle = Gtk.ToggleButton(label=self.t("Включить"))
         self.btn_unit_toggle.set_tooltip_text(self.t(
-            "Включать службу пула при входе и запускать сейчас / выключить и остановить."))
+            "Включить / отключить службу пула: включение — автозапуск при входе + запуск сейчас; "
+            "отключение — остановка и снятие автозапуска. Служба (systemd --user proxy-pool.service) — "
+            "отдельный процесс под systemd: работает, даже когда трей закрыт, и перезапускается systemd."))
         self.btn_unit_toggle.connect("toggled", self._on_pool_unit_toggle)
         row_s.pack_start(self.btn_unit_toggle, False, False, 0)
         vs.pack_start(row_s, False, False, 0)
         self.lbl_pool_unit_hint = Gtk.Label(label=self.t(
-            "Служба и встроенный супервизор пула заменяют друг друга — включайте что-то одно."))
+            "Служба пула (systemd --user proxy-pool.service) — отдельный процесс: работает, даже когда "
+            "трей закрыт, автозапуск при входе, перезапуск при падении. Встроенный супервизор — менеджер "
+            "пула внутри NekoPool (трея): без systemd, но живёт только пока запущен трей/приложение. "
+            "Они заменяют друг друга — включайте что-то одно."))
         self.lbl_pool_unit_hint.set_xalign(0)
         self.lbl_pool_unit_hint.set_line_wrap(True)
         self.lbl_pool_unit_hint.set_opacity(0.7)
@@ -2198,12 +2302,28 @@ class SettingsWindow(Gtk.Window):
                                 "удаляются. 0 — без ограничения."),
             (self.spin_logs_mb, "Максимальный размер каждого *.log пула, МБ. При превышении старые записи "
                                 "замещаются новыми (файл подрезается). 0 — без ограничения."),
-            (self.chk_supervisor, "Трей сам запускает и держит proxy-pool-manager, если служба proxy-pool.service не используется."),
+            (self.spin_traffic_days, "За сколько дней показывать суммарный объём трафика рядом со скоростью в анимации."),
+            (self.chk_supervisor, "Встроенный супервизор: менеджер пула запускается внутри NekoPool (трея) и "
+                                  "держится, пока запущено приложение — systemd не нужен. Альтернатива — служба "
+                                  "пула (systemd --user proxy-pool.service): отдельный процесс, живёт без трея, "
+                                  "автозапуск при входе, перезапуск при падении. Включайте что-то одно. "
+                                  "На Windows используется всегда."),
         ):
             w.set_tooltip_text(self.t(tip))
         self.combo_sites_period.set_tooltip_text(self.t(
             "За какой период считать частые сайты (по логу обращений через умный порт)."))
-        self.nb.append_page(sw, Gtk.Label(label="Настройки"))
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        page.pack_start(sw, True, True, 0)
+        bar_s = Gtk.Box(spacing=8)
+        bar_s.set_border_width(8)
+        self.btn_save_all = Gtk.Button(label=self.t("Сохранить изменения"))
+        self.btn_save_all.set_tooltip_text(self.t(
+            "Сохранить всё: параметры пула (pool.json) и настройки приложения. Кнопка всегда видна "
+            "внизу справа, вне прокрутки."))
+        self.btn_save_all.connect("clicked", self._on_save_all)
+        bar_s.pack_end(self.btn_save_all, False, False, 0)
+        page.pack_start(bar_s, False, False, 0)
+        self.nb.append_page(page, Gtk.Label(label="Настройки"))
 
     def _settings_cols_need(self, cols: int) -> int:
         """Какой минимум ширины нужен гридам настроек при данном числе колонок."""
@@ -2214,10 +2334,19 @@ class SettingsWindow(Gtk.Window):
             if grid is None or not items:
                 continue
             rows: dict = {}
-            for idx, (lbl, w) in enumerate(items):
-                r = idx // cols
-                rows[r] = rows.get(r, 0) + ((lbl.get_preferred_width()[0] + 6) if lbl is not None else 0) \
-                          + w.get_preferred_width()[0] + 18
+            row, col = 0, 0
+            for lbl, w in items:
+                if getattr(w, "_full_row", False):
+                    col = 0
+                    row += 1
+                    need = max(need, w.get_preferred_width()[0] + 14)
+                    continue
+                if col >= cols:
+                    col = 0
+                    row += 1
+                rows[row] = rows.get(row, 0) + ((lbl.get_preferred_width()[0] + 6) if lbl is not None else 0) \
+                    + w.get_preferred_width()[0] + 18
+                col += 1
             if rows:
                 need = max(need, max(rows.values()))
         return need
@@ -2240,6 +2369,104 @@ class SettingsWindow(Gtk.Window):
         """Адаптивная вёрстка настроек: колонки по фактической ширине виджетов."""
         self._layout_settings(self._pick_settings_cols(width))
 
+    def _build_tab_help(self):
+        """Вкладка «Помощь»: о программе, версия, лог изменений и справка."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_border_width(14)
+
+        frame_about = Gtk.Frame()
+        frame_about.set_label_widget(self._sect(self.t("О программе")))
+        va = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        va.set_border_width(10)
+        lbl_name = Gtk.Label()
+        lbl_name.set_markup(f"<big><b>NekoPool {GLib.markup_escape_text(__version__)}</b></big>")
+        lbl_name.set_xalign(0)
+        va.pack_start(lbl_name, False, False, 0)
+        lbl_ver = Gtk.Label(label=f"{self.t('Версия')}: {__version__}")
+        lbl_ver.set_xalign(0)
+        lbl_ver.set_selectable(True)
+        va.pack_start(lbl_ver, False, False, 0)
+        lbl_desc = Gtk.Label()
+        lbl_desc.set_xalign(0)
+        lbl_desc.set_line_wrap(True)
+        lbl_desc.set_max_width_chars(78)
+        lbl_desc.set_text(self.t(
+            "NekoPool — пульт управления и наблюдатель за VPN-пулом proxy-pool: живая схема пула "
+            "(анимация «список» и «кольцо» или текстовый режим), статистика (чемпион, задержки, "
+            "сервисы, хроника, LLM-пробы, скан нод), подписки (файлы и URL, массовое добавление "
+            "списком), умный выбор лучшей ноды под сервис/сайт с отдельным smart-фронтом и "
+            "исключениями, настройки пула и приложения, лимиты истории и логов, служба systemd "
+            "или встроенный супервизор, трей, веб-панель и MCP-сервер для агентов."))
+        va.pack_start(lbl_desc, False, False, 0)
+        link = Gtk.LinkButton(uri="https://github.com/TemplarD/neko-pool",
+                              label="github.com/TemplarD/neko-pool")
+        link.set_halign(Gtk.Align.START)
+        va.pack_start(link, False, False, 0)
+        frame_about.add(va)
+        box.pack_start(frame_about, False, False, 0)
+
+        frame_docs = Gtk.Frame()
+        frame_docs.set_label_widget(self._sect(self.t("Документация")))
+        vd = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        vd.set_border_width(10)
+        row = Gtk.Box(spacing=8)
+        row.set_halign(Gtk.Align.START)
+        btn_log = Gtk.Button(label=self.t("Лог изменений"))
+        btn_log.set_tooltip_text(self.t("Открыть окно с логом изменений версий (CHANGELOG.md)."))
+        btn_log.connect("clicked", lambda *_: self._show_doc("CHANGELOG.md", self.t("Лог изменений")))
+        row.pack_start(btn_log, False, False, 0)
+        btn_help = Gtk.Button(label=self.t("Справка"))
+        btn_help.set_tooltip_text(self.t(
+            "Открыть справку: о программе, как всё устроено и описание разделов управления."))
+        btn_help.connect("clicked", lambda *_: self._show_doc(
+            "HELP.en.md" if getattr(self.app, "lang", "ru") == "en" else "HELP.md", self.t("Справка")))
+        row.pack_start(btn_help, False, False, 0)
+        vd.pack_start(row, False, False, 0)
+        lbl_docs = Gtk.Label()
+        lbl_docs.set_xalign(0)
+        lbl_docs.set_line_wrap(True)
+        lbl_docs.set_max_width_chars(78)
+        lbl_docs.set_opacity(0.75)
+        lbl_docs.set_text(self.t(
+            "«Лог изменений» — история версий (CHANGELOG.md). «Справка» — подробное руководство: "
+            "сначала в общем виде, затем по разделам управления (обзор, статистика, подписки, "
+            "умный выбор, настройки, служба пула)."))
+        vd.pack_start(lbl_docs, False, False, 0)
+        frame_docs.add(vd)
+        box.pack_start(frame_docs, False, False, 0)
+
+        self.nb.append_page(box, Gtk.Label(label=self.t("Помощь")))
+
+    def _show_doc(self, filename: str, title: str):
+        """Окно с текстом документа из пакета/репозитория (CHANGELOG.md, docs/HELP*.md)."""
+        path = config.docs_file(filename)
+        text = ""
+        if path is not None:
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                text = ""
+        if not text:
+            text = self.t("Файл документации не найден в пакете.")
+        dlg = Gtk.Dialog(title=title, transient_for=self, modal=False)
+        dlg.set_default_size(780, 640)
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        tv = Gtk.TextView()
+        tv.set_editable(False)
+        tv.set_cursor_visible(False)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        tv.set_left_margin(14)
+        tv.set_right_margin(14)
+        tv.set_top_margin(10)
+        tv.set_bottom_margin(10)
+        tv.get_buffer().set_text(text)
+        sw.add(tv)
+        dlg.get_content_area().pack_start(sw, True, True, 0)
+        dlg.add_button(self.t("Закрыть"), Gtk.ResponseType.CLOSE)
+        dlg.connect("response", lambda d, *_: d.destroy())
+        dlg.show_all()
+
     def _layout_settings(self, cols: int):
         if cols == getattr(self, "_set_cols", None):
             return
@@ -2249,13 +2476,20 @@ class SettingsWindow(Gtk.Window):
             for ch in list(grid.get_children()):
                 grid.remove(ch)
             row = 0
-            for idx, (lbl, w) in enumerate(items):
+            col = 0
+            for lbl, w in items:
+                if getattr(w, "_full_row", False):
+                    if col != 0:
+                        row += 1
+                        col = 0
+                    grid.attach(w, 0, row, cols * 2, 1)
+                    row += 1
+                    continue
                 is_chk_ = isinstance(w, Gtk.CheckButton)
                 w.set_hexpand(not is_chk_)
                 if is_chk_:
                     w.set_halign(Gtk.Align.START)
                 if cols == 1:
-                    # «планшетный» режим: подпись сверху, поле на всю ширину ниже
                     if lbl is not None:
                         grid.attach(lbl, 0, row, 1, 1)
                         row += 1
@@ -2267,12 +2501,15 @@ class SettingsWindow(Gtk.Window):
                         grid.attach(w, 0, row, 1, 1)
                         row += 1
                 else:
-                    r, c = divmod(idx, cols)
+                    if col >= cols:
+                        col = 0
+                        row += 1
                     if lbl is not None:
-                        grid.attach(lbl, c * 2, r, 1, 1)
-                        grid.attach(w, c * 2 + 1, r, 1, 1)
+                        grid.attach(lbl, col * 2, row, 1, 1)
+                        grid.attach(w, col * 2 + 1, row, 1, 1)
                     else:
-                        grid.attach(w, c * 2, r, 2, 1)
+                        grid.attach(w, col * 2, row, 2, 1)
+                    col += 1
             grid.show_all()
             grid.queue_resize()
 
@@ -2317,6 +2554,7 @@ class SettingsWindow(Gtk.Window):
                 self.lbl_applied.show()
             else:
                 self.lbl_applied.hide()
+            self._update_mode_indicators(st)
 
         self._update_subs()
         self._update_smart()
@@ -2326,6 +2564,21 @@ class SettingsWindow(Gtk.Window):
         if not getattr(self.app, "lite_mode", False):
             self.canvas.queue_draw()
         apply_lang_tree(self, self.lang)
+
+    def _update_mode_indicators(self, st):
+        """Индикаторы у анимации: чем сейчас работает пул — службой или встроенным супервизором."""
+        pu = st.get("pool_unit") or {}
+        sup = st.get("supervisor") or {}
+        mode = (st.get("service") or {}).get("mode")
+        sup_act = bool(mode == "supervisor" and sup.get("alive", False))
+        svc_act = bool(pu.get("active") == "active") and not sup_act
+        for lbl_, on_, txt_ in ((getattr(self, "lbl_mode_svc", None), svc_act, "служба"),
+                                (getattr(self, "lbl_mode_sup", None), sup_act, "супервизор")):
+            if lbl_ is None:
+                continue
+            col_ = "#7bd88f" if on_ else "#8a86a8"
+            dot_ = "●" if on_ else "○"
+            lbl_.set_markup(f"<span foreground='{col_}'>{dot_} {GLib.markup_escape_text(self.t(txt_))}</span>")
 
     def _update_subs(self):
         st = self.app.state or {}
@@ -2537,20 +2790,9 @@ class SettingsWindow(Gtk.Window):
         GLib.timeout_add(260, self._flash_history_step)
         return False
 
-    @staticmethod
-    def _fmt_bytes(n) -> str:
-        """Байты → «960 МБ» / «1.02 ГБ»."""
-        try:
-            v = float(n or 0)
-        except (TypeError, ValueError):
-            v = 0.0
-        if v >= 1024 ** 3:
-            return f"{v / 1024 ** 3:.2f} ГБ"
-        if v >= 1024 ** 2:
-            return f"{v / 1024 ** 2:.0f} МБ"
-        if v >= 1024:
-            return f"{v / 1024:.0f} КБ"
-        return f"{v:.0f} Б"
+    def _fmt_bytes(self, n) -> str:
+        """Байты → «960 МБ» / «1.02 ГБ» (единицы локализуются)."""
+        return fmt_bytes(n, self.lang)
 
     def _update_storage_info(self, st):
         """Строка «История: 960 МБ (лимит …) · логи: …» — обновляем нечасто (каждые ~15 с или при сдвиге >5 МБ)."""
@@ -2637,7 +2879,8 @@ class SettingsWindow(Gtk.Window):
             tbv = sum(int(v.get("bytes") or 0) for v in (tr.get("members") or {}).values())
             ws = float(tr.get("window_s") or 20)
             lines.append("")
-            lines.append(f"трафик за {ws:.0f} с: {self._fmt_bytes(tbv)} · ≈ {PoolCanvas._fmt_speed(tbv / ws if ws else 0)}"
+            lines.append(f"{self.t('трафик за')} {ws:.0f} {self.t('с')}: {self._fmt_bytes(tbv)} · "
+                         f"≈ {fmt_speed(tbv / ws if ws else 0, self.lang)}"
                          f" · соединений: {int(tr.get('active') or 0)}")
         if targets:
             lines.append("")
@@ -2685,6 +2928,8 @@ class SettingsWindow(Gtk.Window):
             self.spin_hist_mb.set_value(int(settings.get("history_max_mb") or 0))
         if not self.spin_logs_mb.has_focus():
             self.spin_logs_mb.set_value(int(settings.get("logs_max_mb") or 0))
+        if not self.spin_traffic_days.has_focus():
+            self.spin_traffic_days.set_value(int(settings.get("traffic_period_days") or 7))
         if not self.chk_lite.has_focus():
             self.chk_lite.set_active(bool(settings.get("lite_mode")))
         self._update_storage_info(st)
@@ -2706,6 +2951,7 @@ class SettingsWindow(Gtk.Window):
             self.btn_unit_install.set_sensitive(not inst)
             self.btn_unit_remove.set_sensitive(inst)
             self.btn_unit_toggle.set_sensitive(inst)
+            self.btn_unit_toggle.set_label(self.t("Отключить") if en else self.t("Включить"))
             self.btn_unit_toggle.set_active(en)
             self._loading = False
         if not self.chk_supervisor.has_focus():
@@ -2777,12 +3023,13 @@ class SettingsWindow(Gtk.Window):
     # ---------------- действия ----------------
     def _note(self, text, error=False):
         self.lbl_msg.set_markup(
-            f"<span foreground='{'#ff7b7b' if error else '#7bd88f'}'>{GLib.markup_escape_text(text)}</span>")
+            f"<span foreground='{'#ff7b7b' if error else '#7bd88f'}'>{GLib.markup_escape_text(self.t(text))}</span>")
 
-    def _bg(self, fn, ok_msg: str, on_ok=None):
+    def _bg(self, fn, ok_msg: str | None = None, on_ok=None):
         """Выполнить fn в потоке; on_ok/сообщение — в главном потоке (GTK безопасно)."""
         def done():
-            self._note(ok_msg)
+            if ok_msg:
+                self._note(ok_msg)
             if on_ok is not None:
                 try:
                     on_ok()
@@ -2993,7 +3240,13 @@ class SettingsWindow(Gtk.Window):
             self.ent_hiddify.set_text(found.get("path") or "")
         self._bg(do, "автопоиск Hiddify выполнен", on_ok=apply_found)
 
-    def _on_save_pool(self, *_):
+    def _on_save_all(self, *_):
+        """Общая кнопка «Сохранить изменения» (внизу справа): пул + настройки приложения."""
+        self._on_save_pool(quiet=True)
+        self._on_save_app(quiet=True)
+        self._note(self.t("настройки сохранены: пул и приложение"))
+
+    def _on_save_pool(self, *_, quiet: bool = False):
         calls = [
             ("check_interval_sec", int(self.spin_check_int.get_value())),
             ("check_timeout_sec", int(self.spin_check_to.get_value())),
@@ -3010,9 +3263,9 @@ class SettingsWindow(Gtk.Window):
                 self.app.client.post("/api/control/pool-option", {"key": "check_url", "value": url})
             if front != cur_front:
                 self.app.client.post("/api/control/front-port", {"port": front})
-        self._bg(do, "параметры пула сохранены (примените изменения)")
+        self._bg(do, None if quiet else "параметры пула сохранены (примените изменения)")
 
-    def _on_save_app(self, *_):
+    def _on_save_app(self, *_, quiet: bool = False):
         payload = {
             "hiddify_bin": self.ent_hiddify.get_text().strip(),
             "smart_interval_sec": int(self.spin_smart_int.get_value()),
@@ -3027,6 +3280,7 @@ class SettingsWindow(Gtk.Window):
             "tray_refresh_sec": int(self.spin_tray_refresh.get_value()),
             "history_max_mb": int(self.spin_hist_mb.get_value()),
             "logs_max_mb": int(self.spin_logs_mb.get_value()),
+            "traffic_period_days": int(self.spin_traffic_days.get_value()),
             "lite_mode": bool(self.chk_lite.get_active()),
         }
         self._apply_autostart(payload["autostart"])
@@ -3039,7 +3293,7 @@ class SettingsWindow(Gtk.Window):
         def saved():
             self._lang_dirty = False
             self._pending_lang = None
-        self._bg(do, "настройки сохранены", on_ok=saved)
+        self._bg(do, None if quiet else "настройки сохранены", on_ok=saved)
 
     def _apply_autostart(self, on: bool):
         """Создать/удалить ~/.config/autostart/neko-pool-tray.desktop."""

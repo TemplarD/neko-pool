@@ -22,31 +22,127 @@ async function api(path, opts) {
 let LANG = 'ru';
 let I18N = {};
 const tr = s => (I18N[LANG] && I18N[LANG][s]) || s;
+let _PHRASES = [];
+let _i18nObs = null;
+let _i18nScheduled = false;
+const _nodeOrig = new WeakMap();
+const _nodeLast = new WeakMap();
+const _Cyr = /[А-Яа-яЁё]/;
+
+function _buildPhrases(dict) {
+  const seen = new Set();
+  const list = [];
+  const unitRe = /^[А-ЯЁ]{1,3}(\/[а-яё]+)?$/;
+  for (const k of Object.keys(dict)) {
+    if (k.length > 300 || !_Cyr.test(k) || /[<>]/.test(k)) continue;
+    const key = k.trim();
+    const isUnit = unitRe.test(key);
+    if (!isUnit && key.length < 4) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    let val = String(dict[k]);
+    if (val !== k) val = val.trim();     // у ключей с пробелами по краям — без двойных пробелов
+    list.push([key, val]);
+  }
+  list.sort((a, b) => b[0].length - a[0].length);
+  return list;
+}
+
+let _reCache = {};
+function _phraseRe(key) {
+  if (_reCache[key] !== undefined) return _reCache[key];
+  const esc = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const unit = /^[А-ЯЁ]{1,3}(\/[а-яё]+)?$/.test(key);
+  let re = null;
+  try {
+    re = unit
+      ? new RegExp(`(?<![А-Яа-яЁё])${esc}(?![А-Яа-яЁё])`, 'g')
+      : new RegExp(`(?<![А-Яа-яЁё0-9])${esc}(?![А-Яа-яЁё0-9])`, 'g');
+  } catch (e) { re = null; }
+  _reCache[key] = re;
+  return re;
+}
+
+function _trText(src, dict) {
+  if (!src || !_Cyr.test(src)) return src;
+  const key = src.trim();
+  if (key && dict[key] !== undefined) return src.replace(key, dict[key]);
+  let out = src;
+  for (const [k, v] of _PHRASES) {
+    if (out.indexOf(k) === -1) continue;
+    const re = _phraseRe(k);
+    out = re ? out.replace(re, v) : out.split(k).join(v);
+  }
+  return out;
+}
+
+function _trNode(n, dict) {
+  const cur = n.nodeValue;
+  if (!cur || !_Cyr.test(cur) && !_nodeOrig.has(n)) return;
+  let orig;
+  if (_nodeOrig.has(n) && _nodeLast.get(n) === cur) orig = _nodeOrig.get(n);
+  else { orig = cur; _nodeOrig.set(n, orig); }
+  const res = _trText(orig, dict);
+  _nodeLast.set(n, res);
+  if (res !== cur) n.nodeValue = res;
+}
+
+function _trAttr(el, name, dict) {
+  const cur = el.getAttribute(name);
+  if (cur == null || !cur) return;
+  if (!el._i18nAttr) el._i18nAttr = {};
+  const st = el._i18nAttr[name];
+  let orig;
+  if (st && st.last === cur) orig = st.orig;
+  else { orig = cur; el._i18nAttr[name] = {orig, last: cur}; }
+  const res = _trText(orig, dict);
+  el._i18nAttr[name].last = res;
+  if (res !== cur) el.setAttribute(name, res);
+}
+
+function translateTree(root, dict) {
+  dict = dict || I18N[LANG] || {};
+  if (!root) return;
+  if (root.nodeType === 3) { _trNode(root, dict); return; }
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  while (w.nextNode()) _trNode(w.currentNode, dict);
+  const els = root.querySelectorAll ? root.querySelectorAll('[title],[placeholder]') : [];
+  els.forEach(el => { _trAttr(el, 'title', dict); _trAttr(el, 'placeholder', dict); });
+  if (root.getAttribute) { _trAttr(root, 'title', dict); _trAttr(root, 'placeholder', dict); }
+}
+
 function applyDomLang(lang) {
   LANG = lang || 'ru';
   const dict = I18N[LANG] || {};
-  const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  const nodes = [];
-  while (w.nextNode()) nodes.push(w.currentNode);
-  for (const n of nodes) {
-    const src = n._i18nSrc !== undefined ? n._i18nSrc : (n._i18nSrc = n.nodeValue);
-    const key = src.trim();
-    if (!key) continue;
-    const tv = dict[key];
-    if (tv !== undefined) n.nodeValue = src.replace(key, tv);
-  }
-  document.querySelectorAll('[placeholder]').forEach(el => {
-    const src = el._i18nSrcPh !== undefined ? el._i18nSrcPh : (el._i18nSrcPh = el.getAttribute('placeholder'));
-    const tv = dict[src];
-    if (tv !== undefined) el.setAttribute('placeholder', tv);
-  });
-  document.querySelectorAll('[title]').forEach(el => {
-    const src = el._i18nSrcTitle !== undefined ? el._i18nSrcTitle : (el._i18nSrcTitle = el.getAttribute('title'));
-    const tv = dict[src];
-    if (tv !== undefined) el.setAttribute('title', tv);
-  });
+  _PHRASES = _buildPhrases(dict);
+  translateTree(document.body, dict);
   document.documentElement.lang = LANG;
+  if (!_i18nObs && typeof MutationObserver !== 'undefined' && document.body) {
+    _i18nObs = new MutationObserver(muts => {
+      if (LANG === 'ru') return;
+      const d = I18N[LANG] || {};
+      let needTree = false;
+      for (const m of muts) {
+        if (m.type === 'characterData') _trNode(m.target, d);
+        else if (m.type === 'attributes') { _trAttr(m.target, m.attributeName, d); }
+        else if (m.type === 'childList') needTree = true;
+      }
+      if (needTree) {
+        if (_i18nScheduled) return;
+        _i18nScheduled = true;
+        requestAnimationFrame(() => {
+          _i18nScheduled = false;
+          if (LANG !== 'ru') translateTree(document.body, I18N[LANG] || {});
+        });
+      }
+    });
+    _i18nObs.observe(document.body, {
+      childList: true, subtree: true, characterData: true,
+      attributes: true, attributeFilter: ['title', 'placeholder'],
+    });
+  }
 }
+
 async function initI18n() {
   try { I18N = await (await fetch('i18n.json')).json(); } catch (e) { I18N = {}; }
   let lang = 'ru';
@@ -345,6 +441,27 @@ loaders.params = async () => {
   } catch (e) { $('#params-pre').textContent = String(e); }
 };
 
+loaders.help = async () => {
+  try {
+    const r = await api('/api/help?lang=' + encodeURIComponent(LANG || 'ru'));
+    const about = $('#help-about');
+    about.innerHTML = `<h2 style="margin-top:0">🐱 NekoPool <small>v${esc(r.version)}</small></h2>
+      <p>${esc(tr('NekoPool — пульт управления и наблюдатель за VPN-пулом proxy-pool: живая схема пула, статистика, подписки, умный выбор лучшей ноды, настройки, служба пула или встроенный супервизор, трей, веб-панель и MCP-сервер для агентов.'))}</p>
+      <p><a href="${esc(r.repo)}" target="_blank" rel="noopener">${esc(r.repo.replace('https://', ''))}</a></p>`;
+    $('#help-text').style.display = 'none';
+    $('#help-text').dataset.loaded = '0';
+    const show = (key) => () => {
+      const txt = r[key] || tr('Файл документации не найден в пакете.');
+      const pre = $('#help-text');
+      pre.textContent = txt;
+      pre.style.display = '';
+      pre.scrollIntoView({behavior: 'smooth', block: 'start'});
+    };
+    $('#help-changelog').onclick = show('changelog');
+    $('#help-doc').onclick = show('help');
+  } catch (e) { $('#help-about').textContent = String(e); }
+};
+
 /* ленивая загрузка при первом открытии вкладки */
 const origClick = $$('#nav button').map(b => b.dataset.tab);
 $$('#nav button').forEach(btn => {
@@ -483,6 +600,7 @@ loaders.control = async () => {
         supervisor_enabled: $('#ctl-supervisor').checked,
         history_max_mb: parseInt($('#ctl-hist-mb').value || '0', 10) || 0,
         logs_max_mb: parseInt($('#ctl-logs-mb').value || '0', 10) || 0,
+        traffic_period_days: Math.max(1, Math.min(365, parseInt($('#ctl-traffic-days').value || '7', 10) || 7)),
       })});
       applyDomLang(newLang);
     }, 'настройки сохранены'));
@@ -580,7 +698,7 @@ loaders.control = async () => {
         <td style="white-space:nowrap">
           <button data-tpick="${esc(t.name)}">Подобрать</button>
           ${t.assign_member ? `<button data-tclear="${esc(t.name)}">Сбросить</button>` : ''}
-          ${t.kind === 'site' ? `<button data-tdel="${esc(t.name)}">✕</button>` : ''}
+          <button data-tdel="${esc(t.name)}" title="Удалить цель">✕</button>
         </td></tr>`;
     }).join('') || '<tr><td colspan="6" class="warn">целей нет</td></tr>';
     const sitesInfo = $('#ctl-sites-info');
@@ -603,7 +721,8 @@ loaders.control = async () => {
                            ['#ctl-smart-topk', settings.smart_top_k], ['#ctl-threshold', settings.auto_site_threshold],
                            ['#ctl-check-int', pool.check_interval_sec], ['#ctl-check-to', pool.check_timeout_sec],
                            ['#ctl-check-url', pool.check_url], ['#ctl-svc-int', pool.service_check_interval_sec],
-                           ['#ctl-hist-mb', settings.history_max_mb ?? 0], ['#ctl-logs-mb', settings.logs_max_mb ?? 0]]) {
+                           ['#ctl-hist-mb', settings.history_max_mb ?? 0], ['#ctl-logs-mb', settings.logs_max_mb ?? 0],
+                           ['#ctl-traffic-days', settings.traffic_period_days ?? 7]]) {
       setIfClean($(id), v ?? '');
     }
     setIfClean($('#ctl-lang'), settings.language || 'ru');

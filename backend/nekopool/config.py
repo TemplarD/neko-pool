@@ -43,6 +43,30 @@ def _find_web_dir() -> Path:
 
 WEB_DIR = _find_web_dir()
 
+
+def docs_file(name: str) -> Path | None:
+    """Найти файл документации (CHANGELOG.md, docs/HELP.md) в репо/пакете."""
+    env = os.environ.get("NEKOPOOL_DOCS")
+    cands: list[Path] = []
+    if env:
+        cands.append(Path(env) / name)
+    cands += [WEB_DIR.parent / "docs" / name,      # репо/docs, /opt/neko-pool/docs
+              WEB_DIR.parent / name,               # репо/CHANGELOG.md, /opt/neko-pool/CHANGELOG.md
+              Path(__file__).resolve().parent.parent.parent / "docs" / name,
+              Path("/usr/share/doc/neko-pool") / name]
+    seen = set()
+    for c in cands:
+        try:
+            c = c.resolve()
+        except OSError:
+            continue
+        if c in seen:
+            continue
+        seen.add(c)
+        if c.is_file():
+            return c
+    return None
+
 PORT = int(os.environ.get("NEKOPOOL_PORT", "8790"))
 POLL_INTERVAL = float(os.environ.get("NEKOPOOL_POLL_INTERVAL", "2.0"))
 #: Сколько дней хранить сырые check-метрики (потом роллап в checks_daily)
@@ -82,6 +106,7 @@ DEFAULT_SETTINGS = {
     "tray_refresh_sec": 5,       # обновление статистики в трее, с
     "anim_mode": "list",         # режим анимации в трее: list (вход слева) | ring (кольцо)
     "lite_mode": False,          # облегчённый текстовый режим обзора (без анимации) для слабых ПК
+    "traffic_period_days": 7,    # период для показа объёма трафика в анимации (дней)
     "history_max_mb": 0,         # лимит размера истории (history.db), МБ; 0 = без лимита
     "logs_max_mb": 20,           # лимит размера *.log (на файл), МБ; 0 = без лимита
 }

@@ -67,14 +67,18 @@ def _target_hosts(name: str, url: str) -> list[str]:
 
 
 def ensure_targets(conn) -> None:
-    """Добавить/обновить цели из pool.json['services']."""
+    """Добавить/обновить цели из pool.json['services'] (кроме скрытых пользователем)."""
     pool = control.load_pool()
+    try:
+        hidden = {r["name"] for r in conn.execute("SELECT name FROM smart_hidden").fetchall()}
+    except Exception:
+        hidden = set()
     for svc in pool.get("services") or []:
         if not isinstance(svc, dict):
             continue
         name = str(svc.get("name") or "").strip().lower()
         url = str(svc.get("url") or "").strip()
-        if not name or not url:
+        if not name or not url or name in hidden:
             continue
         hosts = ",".join(_target_hosts(name, url))
         row = conn.execute("SELECT hosts FROM smart_targets WHERE name=?", (name,)).fetchone()
@@ -121,6 +125,10 @@ def add_target(conn, name: str, url: str = "", hosts: str | list[str] | None = N
         url = "https://" + hosts.split(",")[0].strip() + "/"
     if conn.execute("SELECT 1 FROM smart_targets WHERE name=?", (name,)).fetchone():
         raise SmartError(f"цель '{name}' уже существует")
+    try:
+        conn.execute("DELETE FROM smart_hidden WHERE name=?", (name,))   # пересоздание снимает скрытие
+    except Exception:
+        pass
     conn.execute("INSERT INTO smart_targets(name,url,hosts,kind,enabled,ts) VALUES(?,?,?,?,1,?)",
                  (name, url, hosts, kind, time.time()))
     conn.commit()
@@ -128,13 +136,72 @@ def add_target(conn, name: str, url: str = "", hosts: str | list[str] | None = N
 
 
 def remove_target(conn, name: str) -> dict:
-    cur = conn.execute("DELETE FROM smart_targets WHERE name=? AND kind='site'", (name,))
+    """Удалить цель любого типа; сервис из pool.json — скрыть, чтобы ensure_targets не вернул."""
+    row = conn.execute("SELECT kind FROM smart_targets WHERE name=?", (name,)).fetchone()
+    if row is None:
+        conn.execute("DELETE FROM smart_best WHERE target=?", (name,))
+        conn.execute("DELETE FROM smart_assign WHERE target=?", (name,))
+        conn.commit()
+        raise SmartError(f"цель '{name}' не найдена")
+    conn.execute("DELETE FROM smart_targets WHERE name=?", (name,))
     conn.execute("DELETE FROM smart_best WHERE target=?", (name,))
     conn.execute("DELETE FROM smart_assign WHERE target=?", (name,))
+    if row["kind"] == "service":
+        try:
+            conn.execute("INSERT OR REPLACE INTO smart_hidden(name, ts) VALUES(?, ?)", (name, time.time()))
+        except Exception:
+            pass
     conn.commit()
-    if cur.rowcount == 0:
-        raise SmartError(f"цель '{name}' не найдена (сервисы из pool.json не удаляются)")
     return {"name": name, "removed": True}
+
+
+# ---------------- суточный трафик ----------------
+
+class TrafficCounter:
+    """Буфер трафика по дням: add() из потока фронта, flush() — в SQLite (traffic_daily)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._days: dict[int, int] = {}
+
+    def add(self, nbytes: int, ts: float | None = None) -> None:
+        try:
+            n = int(nbytes or 0)
+        except (TypeError, ValueError):
+            return
+        if n <= 0:
+            return
+        day = int((time.time() if ts is None else float(ts)) // 86400)
+        with self._lock:
+            self._days[day] = self._days.get(day, 0) + n
+
+    def flush(self, conn) -> int:
+        with self._lock:
+            days, self._days = self._days, {}
+        if not days:
+            return 0
+        conn.executemany(
+            "INSERT INTO traffic_daily(day, bytes) VALUES(?,?) "
+            "ON CONFLICT(day) DO UPDATE SET bytes = bytes + excluded.bytes",
+            list(days.items()))
+        conn.commit()
+        return len(days)
+
+
+def traffic_for_days(conn, days: int, now: float | None = None) -> int:
+    """Суммарный трафик (байты) за последние `days` дней (включая сегодня), из traffic_daily."""
+    now = time.time() if now is None else now
+    try:
+        d = max(1, int(days))
+    except (TypeError, ValueError):
+        d = 7
+    d0 = int(now // 86400) - (d - 1)
+    try:
+        row = conn.execute("SELECT COALESCE(SUM(bytes), 0) FROM traffic_daily WHERE day >= ?",
+                           (d0,)).fetchone()
+    except Exception:
+        return 0
+    return int(row[0] or 0)
 
 
 def set_target_enabled(conn, name: str, enabled: bool) -> dict:
@@ -602,11 +669,12 @@ class SmartRunner(threading.Thread):
     """Фон: обновляет цели, по интервалу перепроверяет лучшие ноды и назначения."""
 
     def __init__(self, conn, interval: float | None = None, hits: HitCounter | None = None,
-                 tick_cb=None):
+                 tick_cb=None, traffic: "TrafficCounter | None" = None):
         super().__init__(name="smart-runner", daemon=True)
         self.conn = conn
         self.interval = float(interval or control.settings().get("smart_interval_sec") or 300)
         self.hits = hits or HitCounter()
+        self.traffic = traffic or TrafficCounter()
         self.tick_cb = tick_cb
         self._stop_evt = threading.Event()
         self._wake = threading.Event()
@@ -625,6 +693,10 @@ class SmartRunner(threading.Thread):
     def run_once(self, force: bool = False) -> dict:
         ensure_targets(self.conn)
         self.hits.flush(self.conn)
+        try:
+            self.traffic.flush(self.conn)
+        except Exception:
+            pass
         st = control.settings()
         summary = {"enabled": bool(st.get("smart_enabled")), "picked": [], "assigned": []}
         if not st.get("smart_enabled"):
@@ -677,6 +749,7 @@ class SmartRunner(threading.Thread):
             if time.time() - last_flush > 10:
                 try:
                     self.hits.flush(self.conn)
+                    self.traffic.flush(self.conn)
                 except Exception:
                     pass
                 last_flush = time.time()

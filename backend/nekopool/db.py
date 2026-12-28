@@ -201,6 +201,16 @@ CREATE TABLE IF NOT EXISTS site_hit_log(
 );
 CREATE INDEX IF NOT EXISTS idx_site_hit_log_ts ON site_hit_log(ts);
 -- обращения по (хост × приложение): из какого приложения шёл трафик к сайту
+-- суточный трафик через smart-фронт (day = int(ts // 86400), UTC) — для «объём за N дней»
+CREATE TABLE IF NOT EXISTS traffic_daily(
+  day INTEGER PRIMARY KEY,
+  bytes INTEGER NOT NULL DEFAULT 0
+);
+-- скрытые (удалённые пользователем) сервис-цели: ensure_targets их не воскрешает
+CREATE TABLE IF NOT EXISTS smart_hidden(
+  name TEXT PRIMARY KEY,
+  ts REAL
+);
 CREATE TABLE IF NOT EXISTS site_app_hits(
   host TEXT NOT NULL,
   app TEXT NOT NULL DEFAULT '',
@@ -259,7 +269,7 @@ MIGRATIONS = [
 ]
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def connect(path: str | Path) -> sqlite3.Connection:

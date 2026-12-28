@@ -18,6 +18,7 @@
     <button data-tab="llm">LLM</button>
     <button data-tab="control">Пульт</button>
     <button data-tab="params">Параметры</button>
+    <button data-tab="help">Помощь</button>
   </nav>
 </header>
 
@@ -96,6 +97,15 @@
 
   <section id="tab-params" class="tab">
     <pre id="params-pre" class="card">…</pre>
+  </section>
+
+  <section id="tab-help" class="tab">
+    <div class="card" id="help-about">…</div>
+    <div class="filters">
+      <button id="help-changelog">Лог изменений</button>
+      <button id="help-doc">Справка</button>
+    </div>
+    <pre id="help-text" class="card" style="display:none;white-space:pre-wrap"></pre>
   </section>
 
   <section id="tab-control" class="tab">
@@ -196,6 +206,7 @@
       <label><input type="checkbox" id="ctl-supervisor" title="Трей сам запускает и держит proxy-pool-manager, если служба proxy-pool.service не используется."> встроенный супервизор пула (без proxy-pool.service)</label>
       <label>Лимит истории, МБ (0 — без лимита): <input id="ctl-hist-mb" type="number" min="0" max="1000000" style="width:90px" title="Максимальный размер истории (history.db), МБ. При превышении старые записи удаляются, последние остаются. 0 — без ограничения."></label>
       <label>Лимит логов, МБ (0 — без лимита): <input id="ctl-logs-mb" type="number" min="0" max="100000" style="width:80px" title="Максимальный размер каждого *.log пула (manager.log, member-*.log), МБ. При превышении старые записи замещаются новыми. 0 — без ограничения."></label>
+      <label>Период трафика, дн: <input id="ctl-traffic-days" type="number" min="1" max="365" style="width:60px" title="За сколько дней показывать суммарный объём трафика рядом со скоростью в анимации (трей), 1…365."></label>
       <span id="ctl-storage-info" class="hint"></span>
       <button id="ctl-save">Сохранить настройки</button>
     </div>
@@ -210,7 +221,7 @@
   </section>
 </main>
 
-<footer>neko-pool v0.4.1 · пульт управления · <span id="foot-status"></span></footer>
+<footer>neko-pool v0.4.2 · пульт управления · <span id="foot-status"></span></footer>
 <script src="app.js"></script>
 </body>
 </html>

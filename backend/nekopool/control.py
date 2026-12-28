@@ -135,6 +135,8 @@ def save_settings(updates: dict) -> dict:
         raise ControlError("history_max_mb должен быть 0..1000000 (0 — без лимита)")
     if not (0 <= int(cur.get("logs_max_mb") or 0) <= 100000):
         raise ControlError("logs_max_mb должен быть 0..100000 (0 — без лимита)")
+    if "traffic_period_days" in cur and not (1 <= int(cur["traffic_period_days"] or 0) <= 365):
+        raise ControlError("traffic_period_days должен быть 1..365")
     _write_json_atomic(config.settings_file(), cur)
     return cur
 

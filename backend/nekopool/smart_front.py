@@ -70,11 +70,12 @@ class SmartFront(threading.Thread):
     """Сервер на smart_port. routes_fn() → [(suffix, port, target)]."""
 
     def __init__(self, port: int | None = None, db_path=None, hits: smart.HitCounter | None = None,
-                 routes_fn=None):
+                 routes_fn=None, traffic: "smart.TrafficCounter | None" = None):
         super().__init__(name="smart-front", daemon=True)
         self.port = int(port or 12336)
         self.db_path = db_path
         self.hits = hits or smart.HitCounter()
+        self.traffic = traffic or smart.TrafficCounter()
         self._routes_fn = routes_fn
         self._stop_evt = threading.Event()
         self._srv: socket.socket | None = None
@@ -90,6 +91,7 @@ class SmartFront(threading.Thread):
     def _new_entry(self, host: str, port: int | None, kind: str) -> list:
         e = [time.time(), host, port, kind, 0, getattr(self._tls, "app", "")]
         self.recent.append(e)
+        self._tls.entry = e       # для подсчёта байт за день по завершении соединения
         return e
 
     def _bypass_now(self) -> str:
@@ -188,7 +190,14 @@ class SmartFront(threading.Thread):
             pass
         finally:
             self.stats["active"] = max(0, self.stats["active"] - 1)
+            try:
+                e = getattr(self._tls, "entry", None)
+                if e is not None and len(e) > 4 and e[4]:
+                    self.traffic.add(e[4])
+            except Exception:
+                pass
             self._tls.app = ""
+            self._tls.entry = None
             try:
                 conn.close()
             except OSError:
@@ -412,6 +421,7 @@ class SmartService:
     def __init__(self, conn=None, start_threads: bool = True):
         self.conn = conn
         self.hits = smart.HitCounter()
+        self.traffic = smart.TrafficCounter()
         self.runner: smart.SmartRunner | None = None
         self.front: SmartFront | None = None
         self._lock = threading.Lock()
@@ -424,7 +434,8 @@ class SmartService:
         except Exception:
             pass
         if self.runner is None and self._threads:
-            self.runner = smart.SmartRunner(self.conn, hits=self.hits, tick_cb=self.sync_front)
+            self.runner = smart.SmartRunner(self.conn, hits=self.hits, tick_cb=self.sync_front,
+                                            traffic=self.traffic)
             self.runner.start()
         self.sync_front()
 
@@ -436,12 +447,14 @@ class SmartService:
         with self._lock:
             f = self.front
             if want and f is None:
-                self.front = SmartFront(port=int(st.get("smart_port") or 12336), hits=self.hits)
+                self.front = SmartFront(port=int(st.get("smart_port") or 12336), hits=self.hits,
+                                        traffic=self.traffic)
                 if self._threads:
                     self.front.start()
             elif want and f is not None and f.port != int(st.get("smart_port") or 12336):
                 f.stop()
-                self.front = SmartFront(port=int(st.get("smart_port") or 12336), hits=self.hits)
+                self.front = SmartFront(port=int(st.get("smart_port") or 12336), hits=self.hits,
+                                        traffic=self.traffic)
                 if self._threads:
                     self.front.start()
             elif not want and f is not None:

@@ -165,10 +165,38 @@ def test_add_remove_target(env):
     smart.remove_target(env.conn, "mysite")
     with pytest.raises(smart.SmartError):
         smart.remove_target(env.conn, "mysite")
-    # сервисы из pool.json не удаляются
+    # сервисы из pool.json теперь тоже удаляются — скрываются и не воскресают
     smart.ensure_targets(env.conn)
-    with pytest.raises(smart.SmartError):
-        smart.remove_target(env.conn, "youtube")
+    assert any(x["name"] == "youtube" for x in smart.list_targets(env.conn))
+    smart.remove_target(env.conn, "youtube")
+    assert all(x["name"] != "youtube" for x in smart.list_targets(env.conn))
+    smart.ensure_targets(env.conn)
+    assert all(x["name"] != "youtube" for x in smart.list_targets(env.conn)), "скрытый сервис вернулся"
+    # повторное добавление снимает скрытие
+    smart.add_target(env.conn, "youtube", "https://www.youtube.com", kind="service")
+    assert any(x["name"] == "youtube" for x in smart.list_targets(env.conn))
+    smart.ensure_targets(env.conn)
+    assert any(x["name"] == "youtube" for x in smart.list_targets(env.conn))
+
+
+def test_traffic_counter_daily(env):
+    tc = smart.TrafficCounter()
+    now = 1_700_000_000.0
+    tc.add(1000, ts=now)
+    tc.add(500, ts=now)
+    tc.add(2000, ts=now - 86400)          # вчера
+    tc.add(700, ts=now - 3 * 86400)       # 3 дня назад
+    tc.add(0)
+    assert tc.flush(env.conn) == 3
+    assert tc.flush(env.conn) == 0
+    assert smart.traffic_for_days(env.conn, 1, now=now) == 1500
+    assert smart.traffic_for_days(env.conn, 2, now=now) == 3500
+    assert smart.traffic_for_days(env.conn, 4, now=now) == 4200
+    assert smart.traffic_for_days(env.conn, 30, now=now) == 4200
+    # повторный flush в тот же день аккумулируется
+    tc.add(100, ts=now)
+    tc.flush(env.conn)
+    assert smart.traffic_for_days(env.conn, 1, now=now) == 1600
 
 
 def test_hit_counter(env):

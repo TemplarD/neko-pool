@@ -19,8 +19,8 @@ SINGBOX_URL="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_V
 PYURL="https://www.python.org/ftp/python/3.8.10/python-3.8.10-embed-amd64.zip"
 
 echo "▸ NekoPool $VERSION → Windows installer (nsis)"
-rm -rf "$BUILD/python" "$BUILD/app" "$BUILD/web" "$BUILD/assets" "$BUILD/core"
-mkdir -p "$CACHE" "$BUILD/python" "$BUILD/app" "$BUILD/web" "$BUILD/assets" "$BUILD/core" "$DIST"
+rm -rf "$BUILD/python" "$BUILD/app" "$BUILD/web" "$BUILD/assets" "$BUILD/core" "$BUILD/docs"
+mkdir -p "$CACHE" "$BUILD/python" "$BUILD/app" "$BUILD/web" "$BUILD/assets" "$BUILD/core" "$BUILD/docs" "$DIST"
 
 # --- 1. Python 3.8.10 embeddable -------------------------------------------
 echo "▸ Python 3.8.10 embeddable"
@@ -66,6 +66,8 @@ echo "▸ приложение"
 cp -r "$REPO/backend/nekopool" "$BUILD/app/nekopool"
 rm -rf "$BUILD/app/nekopool/__pycache__"
 cp -r "$REPO/web" "$BUILD/web"
+cp "$REPO"/docs/*.md "$BUILD/docs/"
+cp "$REPO/CHANGELOG.md" "$BUILD/CHANGELOG.md"
 cp "$REPO/assets/neko-pool.svg" "$BUILD/assets/neko-pool.svg"
 cp "$REPO/windows/write_settings.py" "$BUILD/app/write_settings.py"
 cat > "$BUILD/app/neko-pool.py" <<'EOF'
