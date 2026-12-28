@@ -177,6 +177,31 @@ def _sanitize_target_name(host: str) -> str:
 
 # ============================ Анимация пула ============================
 
+class _TextSafeCairo:
+    """Обёртка над cairo.Context: после show_text сбрасывает текущий путь.
+
+    cairo_show_text оставляет контуры глифов в текущем пути; следующие arc()/stroke()/fill()
+    захватывают глифы: от последней надписи к кругу «Интернет» тянется лишняя линия
+    («полоса к названию»), а с even-odd ещё и заливался клин-треугольник.
+    """
+
+    __slots__ = ("_cr",)
+
+    def __init__(self, cr):
+        self._cr = cr
+
+    def __getattr__(self, name):
+        return getattr(self._cr, name)
+
+    def show_text(self, text):
+        self._cr.show_text(text)
+        self._cr.new_path()
+
+    def show_layout(self, layout):
+        self._cr.show_layout(layout)
+        self._cr.new_path()
+
+
 class PoolCanvas(Gtk.DrawingArea):
     """Живая картинка: приложения → вход :front → members (чемпион пульсирует) → интернет."""
 
@@ -448,8 +473,9 @@ class PoolCanvas(Gtk.DrawingArea):
             cr.move_to(sx + cw + 4 * km, top_y + h * 0.78)
             cr.show_text(ping_txt)
 
-    def on_draw(self, _w, cr):
+    def on_draw(self, _w, _cr):
         """Анимация пула: два режима — «список» (вход слева) и «кольцо» (вход в центре)."""
+        cr = _TextSafeCairo(_cr)
         alloc = self.get_allocation()
         W, H = max(alloc.width, 320), max(alloc.height, 160)
         t = time.time()
@@ -2444,8 +2470,15 @@ class SettingsWindow(Gtk.Window):
             for i, s in enumerate(sites[:20]):
                 row = Gtk.Box(spacing=6)
                 lbl = Gtk.Label()
+                aps = s.get("apps") or []
+                app_names = ", ".join(str(a.get("app")) for a in aps[:3] if a.get("app"))
+                app_markup = (f"<span foreground='#8a86a8'> · {GLib.markup_escape_text(app_names)}</span>"
+                              if app_names else "")
                 lbl.set_markup(f"{GLib.markup_escape_text(str(s.get('host')))} — "
-                               f"<b>{s.get('hits')}</b> обр.")
+                               f"<b>{s.get('hits')}</b> обр.{app_markup}")
+                if aps:
+                    lbl.set_tooltip_text("приложения: " + ", ".join(
+                        f"{a.get('app') or '—'} ({a.get('hits')})" for a in aps))
                 lbl.set_xalign(0)
                 lbl.set_ellipsize(Pango.EllipsizeMode.END)
                 row.pack_start(lbl, True, True, 0)

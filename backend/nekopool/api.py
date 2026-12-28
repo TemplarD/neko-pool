@@ -217,15 +217,23 @@ def create_app() -> FastAPI:
             e = members.setdefault(m, {"conns": 0, "bytes": 0})
             e["conns"] += 1
             e["bytes"] += int(nbytes or 0)
-            he = hosts.setdefault(str(host), {"conns": 0, "bytes": 0})
+            he = hosts.setdefault(str(host), {"conns": 0, "bytes": 0, "apps": set()})
             he["conns"] += 1
             he["bytes"] += int(nbytes or 0)
+            try:
+                if len(ev) > 5 and ev[5]:
+                    he["apps"].add(str(ev[5]))
+            except (IndexError, TypeError):
+                pass
+        host_list = []
+        for h, v in hosts.items():
+            host_list.append({"host": h, "conns": v["conns"], "bytes": v["bytes"],
+                              "apps": sorted(v.get("apps") or [])})
         return {
             "active": int(front.stats.get("active") or 0),
             "window_s": 20,
             "members": members,
-            "hosts": sorted(({"host": h, **v} for h, v in hosts.items()),
-                            key=lambda x: x["bytes"], reverse=True)[:12],
+            "hosts": sorted(host_list, key=lambda x: x["bytes"], reverse=True)[:12],
         }
 
     @app.get("/api/smart")

@@ -499,3 +499,49 @@ def test_site_hit_log_period(tmp_path):
     assert smart.period_bounds("custom", from_ts=10.0, to_ts=20.0) == (10.0, 20.0)
     smart.reset_site_hits(conn)
     assert smart.frequent_sites(conn) == []
+
+
+def test_hit_counter_tracks_apps(env):
+    """Частые сайты: приложение-клиент учитывается в истории (site_app_hits + app в логе)."""
+    hc = smart.HitCounter()
+    hc.add("youtube.com", "firefox")
+    hc.add("youtube.com", "firefox")
+    hc.add("youtube.com", "chrome")
+    hc.add("vk.com", "telegram-desktop")
+    hc.flush(env.conn)
+    now = time.time()
+    rows = smart.frequent_sites(env.conn, limit=10, min_hits=1)
+    yt = next(r for r in rows if r["host"] == "youtube.com")
+    assert yt["hits"] == 3
+    apps = {a["app"]: a["hits"] for a in yt["apps"]}
+    assert apps == {"firefox": 2, "chrome": 1}, apps
+    vk = next(r for r in rows if r["host"] == "vk.com")
+    assert vk["apps"] == [{"app": "telegram-desktop", "hits": 1}]
+    # за период (из лога) — тоже с приложениями
+    rows_p = smart.frequent_sites(env.conn, limit=10, min_hits=1, since=now - 60)
+    yt_p = next(r for r in rows_p if r["host"] == "youtube.com")
+    assert {a["app"] for a in yt_p["apps"]} == {"firefox", "chrome"}
+    # сброс чистит и site_app_hits
+    smart.reset_site_hits(env.conn)
+    assert env.conn.execute("SELECT COUNT(*) FROM site_app_hits").fetchone()[0] == 0
+
+
+def test_procattr_self_lookup():
+    """procattr находит имя процесса по порту своего же сокета (Linux)."""
+    import os as _os
+    if _os.name == "nt":
+        return
+    import socket as _s
+    from nekopool import procattr
+    srv = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0)); srv.listen(1)
+    port = srv.getsockname()[1]
+    cli = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
+    cli.connect(("127.0.0.1", port))
+    conn, _ = srv.accept()
+    name = procattr.app_for_peer(cli.getsockname())
+    print("peer:", cli.getsockname(), "→ app:", name)
+    assert name != "", "приложение не определено"
+    assert "python" in name.lower(), name
+    for x in (conn, cli, srv):
+        x.close()

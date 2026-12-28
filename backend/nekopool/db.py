@@ -196,9 +196,19 @@ CREATE TABLE IF NOT EXISTS site_hits(
 CREATE TABLE IF NOT EXISTS site_hit_log(
   ts REAL NOT NULL,
   host TEXT NOT NULL,
-  hits INTEGER NOT NULL
+  hits INTEGER NOT NULL,
+  app TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_site_hit_log_ts ON site_hit_log(ts);
+-- обращения по (хост × приложение): из какого приложения шёл трафик к сайту
+CREATE TABLE IF NOT EXISTS site_app_hits(
+  host TEXT NOT NULL,
+  app TEXT NOT NULL DEFAULT '',
+  hits INTEGER NOT NULL DEFAULT 0,
+  first_ts REAL,
+  last_ts REAL,
+  PRIMARY KEY(host, app)
+);
 CREATE TABLE IF NOT EXISTS member_nodes(
   member TEXT NOT NULL,
   node TEXT NOT NULL,
@@ -245,10 +255,11 @@ MIGRATIONS = [
     ("scan_imports", "member", "TEXT"),
     ("scan_nodes", "sub", "TEXT"),
     ("scan_nodes", "ts", "REAL"),
+    ("site_hit_log", "app", "TEXT"),
 ]
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def connect(path: str | Path) -> sqlite3.Connection:

@@ -476,16 +476,17 @@ class HitCounter:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._counts: dict[str, int] = {}
+        self._counts: dict[tuple, int] = {}      # (host, app) → hits
 
-    def add(self, host: str) -> None:
+    def add(self, host: str, app: str = "") -> None:
         host = (host or "").strip().lower().rstrip(".")
         if host.startswith("www."):
             host = host[4:]
         if not host:
             return
+        app = (app or "").strip()[:40]
         with self._lock:
-            self._counts[host] = self._counts.get(host, 0) + 1
+            self._counts[(host, app)] = self._counts.get((host, app), 0) + 1
 
     def flush(self, conn) -> int:
         with self._lock:
@@ -493,20 +494,28 @@ class HitCounter:
         if not counts:
             return 0
         now = time.time()
+        host_tot: dict[str, int] = {}
+        for (h, _a), n in counts.items():
+            host_tot[h] = host_tot.get(h, 0) + n
         conn.executemany(
             """INSERT INTO site_hits(host, hits, first_ts, last_ts) VALUES(?,?,?,?)
                ON CONFLICT(host) DO UPDATE SET hits = hits + excluded.hits,
                  last_ts = excluded.last_ts""",
-            [(h, n, now, now) for h, n in counts.items()])
+            [(h, n, now, now) for h, n in host_tot.items()])
         conn.executemany(
-            "INSERT INTO site_hit_log(ts, host, hits) VALUES(?,?,?)",
-            [(now, h, n) for h, n in counts.items()])
+            "INSERT INTO site_hit_log(ts, host, app, hits) VALUES(?,?,?,?)",
+            [(now, h, a, n) for (h, a), n in counts.items()])
+        conn.executemany(
+            """INSERT INTO site_app_hits(host, app, hits, first_ts, last_ts) VALUES(?,?,?,?,?)
+               ON CONFLICT(host, app) DO UPDATE SET hits = hits + excluded.hits,
+                 last_ts = excluded.last_ts""",
+            [(h, a, n, now, now) for (h, a), n in counts.items()])
         # чистка лога старше 30 дней (раз в час, по первому вызову после часа)
         if now - getattr(self, "_last_prune", 0.0) > 3600:
             conn.execute("DELETE FROM site_hit_log WHERE ts < ?", (now - 30 * 86400,))
             self._last_prune = now
         conn.commit()
-        return len(counts)
+        return len(host_tot)
 
 
 def frequent_sites(conn, limit: int = 50, min_hits: int = 1,
@@ -516,18 +525,45 @@ def frequent_sites(conn, limit: int = 50, min_hits: int = 1,
         rows = conn.execute(
             "SELECT host, hits, first_ts, last_ts FROM site_hits WHERE hits>=? ORDER BY hits DESC LIMIT ?",
             (int(min_hits), int(limit))).fetchall()
-        return [dict(r) for r in rows]
+        out = [dict(r) for r in rows]
+        hosts = [r["host"] for r in out]
+        apps: dict[str, list] = {}
+        if hosts:
+            qs = ",".join("?" * len(hosts))
+            try:
+                for a in conn.execute(
+                        f"SELECT host, app, hits FROM site_app_hits WHERE host IN ({qs}) "
+                        "AND app<>'' ORDER BY hits DESC", hosts):
+                    if len(apps.setdefault(a["host"], [])) < 3:
+                        apps[a["host"]].append({"app": a["app"], "hits": a["hits"]})
+            except Exception:
+                pass
+        for r in out:
+            r["apps"] = apps.get(r["host"], [])
+        return out
     cond = ["ts >= ?"]
     params: list = [float(since) if since is not None else 0.0]
     if until is not None:
         cond.append("ts <= ?")
         params.append(float(until))
-    params += [int(min_hits), int(limit)]
+    where = " AND ".join(cond)
     rows = conn.execute(
         "SELECT host, SUM(hits) AS hits, MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM site_hit_log "
-        f"WHERE {' AND '.join(cond)} GROUP BY host HAVING SUM(hits) >= ? "
-        "ORDER BY hits DESC LIMIT ?", params).fetchall()
-    return [dict(r) for r in rows]
+        f"WHERE {where} GROUP BY host HAVING SUM(hits) >= ? "
+        "ORDER BY hits DESC LIMIT ?", params + [int(min_hits), int(limit)]).fetchall()
+    out = [dict(r) for r in rows]
+    apps: dict[str, list] = {}
+    try:
+        for a in conn.execute(
+                f"SELECT host, app, SUM(hits) AS hits FROM site_hit_log WHERE {where} "
+                "AND app IS NOT NULL AND app<>'' GROUP BY host, app ORDER BY hits DESC", params):
+            if len(apps.setdefault(a["host"], [])) < 3:
+                apps[a["host"]].append({"app": a["app"], "hits": a["hits"]})
+    except Exception:
+        pass
+    for r in out:
+        r["apps"] = apps.get(r["host"], [])
+    return out
 
 
 PERIOD_SECONDS = {
@@ -553,6 +589,10 @@ def period_bounds(period: str | None, now: float | None = None,
 def reset_site_hits(conn) -> None:
     conn.execute("DELETE FROM site_hits")
     conn.execute("DELETE FROM site_hit_log")
+    try:
+        conn.execute("DELETE FROM site_app_hits")
+    except Exception:
+        pass
     conn.commit()
 
 

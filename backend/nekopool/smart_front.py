@@ -18,7 +18,7 @@ import threading
 import time
 import urllib.parse
 
-from . import config, db, smart
+from . import config, db, procattr, smart
 
 
 def _recv_exact(conn: socket.socket, n: int) -> bytes:
@@ -81,13 +81,14 @@ class SmartFront(threading.Thread):
         self._lock = threading.Lock()
         self._routes_cache: tuple[float, list] = (0.0, [])
         self._bypass_cache: tuple[float, str] = (0.0, "")
-        self.recent = collections.deque(maxlen=4000)  # [ts, host, port, kind, bytes]
+        self.recent = collections.deque(maxlen=4000)  # [ts, host, port, kind, bytes, app]
+        self._tls = threading.local()   # app-клиент текущего соединения (на поток)
         self.stats = {"connections": 0, "smart": 0, "champion": 0, "direct": 0,
                       "errors": 0, "active": 0, "bytes": 0}
         self.bound = threading.Event()
 
     def _new_entry(self, host: str, port: int | None, kind: str) -> list:
-        e = [time.time(), host, port, kind, 0]
+        e = [time.time(), host, port, kind, 0, getattr(self._tls, "app", "")]
         self.recent.append(e)
         return e
 
@@ -170,6 +171,11 @@ class SmartFront(threading.Thread):
     # ---------- соединение ----------
     def _handle(self, conn: socket.socket) -> None:
         try:
+            # какое приложение открыло соединение (по локальному порту клиента, /proc)
+            try:
+                self._tls.app = procattr.app_for_peer(conn.getpeername())
+            except OSError:
+                self._tls.app = ""
             conn.settimeout(20)
             first = conn.recv(1, socket.MSG_PEEK)
             if not first:
@@ -182,6 +188,7 @@ class SmartFront(threading.Thread):
             pass
         finally:
             self.stats["active"] = max(0, self.stats["active"] - 1)
+            self._tls.app = ""
             try:
                 conn.close()
             except OSError:
@@ -194,7 +201,7 @@ class SmartFront(threading.Thread):
 
     def _note(self, host: str, kind: str) -> None:
         if host:
-            self.hits.add(host)
+            self.hits.add(host, getattr(self._tls, "app", ""))
         if kind == "smart":
             self.stats["smart"] += 1
         elif kind == "champion":

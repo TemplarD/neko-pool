@@ -593,9 +593,12 @@ loaders.control = async () => {
         sitesInfo.textContent = sl.length ? `всего за период: ${sl.reduce((a, s) => a + (s.hits || 0), 0)} обр.` : '';
       }
     }
-    $('#ctl-sites').innerHTML = (sm.sites || []).slice(0, 24).map(s =>
-      `<span style="display:inline-block;margin-right:12px">${esc(s.host)} <b>${s.hits}</b> <button data-siteadd="${esc(s.host)}">+ цель</button></span>`
-    ).join('') || '<span class="hint">пусто</span>';
+    $('#ctl-sites').innerHTML = (sm.sites || []).slice(0, 24).map(s => {
+      const aps = (s.apps || []).map(a => a.app).filter(Boolean);
+      const appHtml = aps.length
+        ? ` <span class="hint" title="${esc((s.apps || []).map(a => `${a.app} (${a.hits})`).join(', '))}">· ${esc(aps.join(', '))}</span>` : '';
+      return `<span style="display:inline-block;margin-right:12px">${esc(s.host)} <b>${s.hits}</b>${appHtml} <button data-siteadd="${esc(s.host)}">+ цель</button></span>`;
+    }).join('') || '<span class="hint">пусто</span>';
     for (const [id, v] of [['#ctl-hiddify', settings.hiddify_bin], ['#ctl-smart-int', settings.smart_interval_sec],
                            ['#ctl-smart-topk', settings.smart_top_k], ['#ctl-threshold', settings.auto_site_threshold],
                            ['#ctl-check-int', pool.check_interval_sec], ['#ctl-check-to', pool.check_timeout_sec],
